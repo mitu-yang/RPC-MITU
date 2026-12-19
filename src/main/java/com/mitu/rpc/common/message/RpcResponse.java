@@ -1,0 +1,44 @@
+package com.mitu.rpc.common.message;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.io.Serializable;
+
+/**
+ * RPC 响应消息：服务端执行完方法后，把结果/状态码包装成该对象返回客户端
+ */
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class RpcResponse implements Serializable {
+
+    private static final long serialVersionUID = 1L;
+    public static final int CODE_SUCCESS = 200;
+    public static final int CODE_FAIL = 500;
+
+    /** 状态码：200 成功，500 失败 */
+    private Integer code;
+    /** 描述信息 */
+    private String message;
+    /** 返回数据 */
+    private Object data;
+
+    public static RpcResponse success(Object data) {
+        return RpcResponse.builder()
+                .code(CODE_SUCCESS)
+                .message("success")
+                .data(data)
+                .build();
+    }
+
+    public static RpcResponse fail(String message) {
+        return RpcResponse.builder()
+                .code(CODE_FAIL)
+                .message(message)
+                .build();
+    }
+}
