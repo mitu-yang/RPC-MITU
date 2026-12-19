@@ -18,7 +18,10 @@ public class TestClient {
         UserService userService = clientProxy.getProxy(UserService.class);
 
         // 2. 远程调用：像调本地方法一样
-        User user = User.builder().userName("mitu").gender(true).build();
+        User user = User.builder()
+                .userName("mitu")
+                .gender(true)
+                .build();
         Integer id = userService.insertUserId(user);
         log.info("插入用户成功，id={}", id);
 

@@ -13,6 +13,7 @@ public class TestServer {
     public static void main(String[] args) {
         // 1. 注册本地服务
         ServiceProvider serviceProvider = new ServiceProvider();
+        //接口全限定名，服务实现类
         serviceProvider.register(UserService.class, new UserServiceImpl());
 
         // 2. 启动 RPC 服务端，监听 9999
