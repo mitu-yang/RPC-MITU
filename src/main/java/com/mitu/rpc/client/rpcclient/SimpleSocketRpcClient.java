@@ -13,12 +13,12 @@ import java.net.Socket;
 /**
  * v1：基于原生 Socket 的 RPC 客户端
  *
- * TODO 实现 sendRequest：
- *  1. 建立连接：new Socket(host, port)
+ * 发送流程：
+ *  1. 建立连接：new Socket() + connect(地址, 3s 超时)，并设置读超时 3s
  *  2. 先创建 ObjectOutputStream（先写），再创建 ObjectInputStream（后读），两端顺序保持一致
  *  3. out.writeObject(request); out.flush()
- *  4. Object resp = in.readObject(); 强转为 RpcResponse 返回
- *  5. 用 try-with-resources 关闭流与 Socket；捕获异常记录日志并返回 RpcResponse.fail(...)
+ *  4. in.readObject() 读出结果并强转为 RpcResponse 返回
+ *  5. 用 try-with-resources 关闭流与 Socket；异常时记录日志并返回 RpcResponse.fail(...)
  */
 @Slf4j
 public class SimpleSocketRpcClient implements RpcClient {
@@ -71,7 +71,6 @@ public class SimpleSocketRpcClient implements RpcClient {
             // 两端创建顺序要一致，否则双方都在等对方先发流头，会卡死
             try (ObjectOutputStream out = new ObjectOutputStream(socket.getOutputStream());
                  ObjectInputStream in = new ObjectInputStream(socket.getInputStream())) {
-
                 // 把客户端的输出流包一层 ObjectOutputStream，让它能“写对象”（内部会自动序列化）
                 // 将 RpcRequest 序列化后写入 socket 输出流发送出去
                 out.writeObject(request);

@@ -12,16 +12,12 @@ import java.lang.reflect.Proxy;
 /**
  * 客户端动态代理：让调用远程接口像调用本地方法一样
  *
- * TODO 实现 invoke：
- *  1. 构建 RpcRequest：
- *     - interfaceName = method.getDeclaringClass().getName()
- *     - methodName    = method.getName()
- *     - params        = args
- *     - paramTypes    = method.getParameterTypes()
+ * invoke 流程：
+ *  1. 组装 RpcRequest：interfaceName = method.getDeclaringClass().getName()，
+ *     methodName = method.getName()，params = args，paramTypes = method.getParameterTypes()
  *  2. RpcResponse response = rpcClient.sendRequest(request)
- *  3. 判断 response 为空或 code != RpcResponse.CODE_SUCCESS：
- *     记录日志并抛出 RuntimeException（或按需求返回 null）
- *  4. 返回 response.getData()
+ *  3. response 为空或 code != RpcResponse.CODE_SUCCESS 时，记录日志并抛 RuntimeException
+ *  4. 返回 response.getData()，代理会把它强转成接口声明的返回值类型
  */
 @Slf4j
 //ClientProxy 是“代办小哥”，负责拦截方法、拼装请求；

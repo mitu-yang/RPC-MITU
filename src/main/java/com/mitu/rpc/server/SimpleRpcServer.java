@@ -13,16 +13,11 @@ import java.util.concurrent.TimeUnit;
 /**
  * v1：基于原生 Socket + 线程池的 RPC 服务端
  *
- * TODO 实现步骤：
- *  1. 成员变量：ServerSocket serverSocket、线程池 ExecutorService、volatile boolean running
- *  2. start(port)：
- *     - 创建 new ServerSocket(port)，running = true
- *     - 初始化线程池（例如 Executors.newFixedThreadPool(或自定义 ThreadPoolExecutor)）
- *     - while (running) 循环 accept() 处理连接：每来一个 socket，提交 new RequestHandler(socket, serviceProvider) 到线程池
- *     - accept() 抛异常时根据 running 判断是否正常退出
- *  3. stop()：
- *     - running = false，关闭 serverSocket（使阻塞中的 accept 抛异常退出）
- *     - shutdown 线程池
+ * 实现流程：
+ *  1. start(port)：创建 ServerSocket 监听端口，初始化固定大小线程池
+ *  2. while (running) 循环 accept() 接收连接，每来一个 Socket 就提交
+ *     new RequestHandler(socket, serviceProvider) 到线程池异步处理
+ *  3. stop()：running = false，关闭 serverSocket 打断 accept() 阻塞，再关闭线程池
  *  4. 注意 accept 循环阻塞，start() 在 v1 中不返回
  */
 @Slf4j
@@ -42,6 +37,8 @@ public class SimpleRpcServer implements RpcServer {
     public void start(int port) {
         try{
             //创建一个serverSocket，监听端口
+            // ServerSocket 是“客服总机”，它不能有输入输出流。
+            // Socket 是“一对一聊天的专线电话”，可以有输入输出流。
             serverSocket = new ServerSocket(port);
             running = true;//开启监听
             //创建固定大小线程池：每个客户端连接交给一个工作线程处理，避免一个连接卡住整个 accept 循环

@@ -15,6 +15,7 @@
         <lombok.version>1.18.48</lombok.version>
         <slf4j.version>2.0.16</slf4j.version>
         <logback.version>1.5.12</logback.version>
+        <netty.version>4.1.142.Final</netty.version>
         <junit.version>5.11.3</junit.version>
     </properties>
 
@@ -45,13 +46,12 @@
             <scope>test</scope>
         </dependency>
 
-        <!-- v2 引入 Netty 时再打开
+        <!-- v2.1 引入 Netty：用 NIO 事件循环替换 v1 的原生 Socket + 线程池 -->
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-all</artifactId>
-            <version>4.1.115.Final</version>
+            <version>${netty.version}</version>
         </dependency>
-        -->
     </dependencies>
 
     <build>
