@@ -7,6 +7,8 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.socket.SocketChannel;
 
+import java.util.concurrent.Executor;
+
 /**
  * 服务端 Pipeline 初始化器：每来一个新连接，Netty 就调用一次 initChannel
  *
@@ -19,10 +21,21 @@ import io.netty.channel.socket.SocketChannel;
  */
 public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
 
+    // 本地服务注册表
     private final ServiceProvider serviceProvider;
 
-    public NettyServerInitializer(ServiceProvider serviceProvider) {
+    // 共享业务线程池
+    private final Executor businessPool;
+
+    // 通过构造方法接收服务注册表和业务线程池
+    public NettyServerInitializer(
+            ServiceProvider serviceProvider,
+            Executor businessPool) {
+
         this.serviceProvider = serviceProvider;
+
+        // 多态赋值
+        this.businessPool = businessPool;
     }
 
     @Override
@@ -35,6 +48,12 @@ public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
         pipeline.addLast(new RpcEncoder());
         // 3. 业务处理器：拿 RpcRequest 反射调用服务，写回 RpcResponse
         //    每个连接 new 一个新的 handler（里面持有共享的 serviceProvider）
-        pipeline.addLast(new NettyServerHandler(serviceProvider));
+        // // 将业务线程池传递给Handler
+        pipeline.addLast(
+                new NettyServerHandler(
+                        serviceProvider,
+                        businessPool
+                )
+        );
     }
 }

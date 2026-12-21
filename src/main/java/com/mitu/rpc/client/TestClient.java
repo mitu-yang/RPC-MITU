@@ -30,7 +30,10 @@ public class TestClient {
 
             User queried = userService.getUserByUserId(id);
             log.info("查询用户结果：{}", queried);
-        } finally {
+        }catch (RuntimeException e) {
+            log.error("远程调用失败：{}", e.getMessage());
+        }
+        finally {
             // Netty 的 EventLoop 线程不是守护线程，不关闭的话 main 跑完 JVM 也不会退出
             NettyRpcClient.shutdown();
         }

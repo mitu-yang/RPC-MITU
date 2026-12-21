@@ -31,6 +31,7 @@ public class RpcEncoder extends MessageToByteEncoder<Object> {
         // 1. 先把对象序列化成字节数组：对象 -> ByteArrayOutputStream -> byte[]
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try (ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+            //依然使用 Java 原生序列化。
             oos.writeObject(msg);
             oos.flush();
         }

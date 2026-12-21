@@ -9,23 +9,12 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.lang.reflect.Method;
 
-/**
- * v2.1 服务端业务处理器：相当于 v1 的 RequestHandler
- *
- * 和 v1 的区别：
- *  - 不需要自己开关 Socket / 流：连接和读写都由 Netty 管理
- *  - 不需要自己开线程池：Netty 的 EventLoop 会回调 channelRead0
- *    （注意：业务方法如果很慢，会阻塞 EventLoop，后面版本可以交给业务线程池）
- *
- * 泛型 <RpcRequest> 的作用：
- *  - 告诉 SimpleChannelInboundHandler 只处理 RpcRequest 类型的消息，其他类型自动跳过
- *  - 处理完会自动释放消息占用的内存（ByteBuf），不用手动 release
- *
- * 处理流程：
- *  1. channelRead0 收到解码后的 RpcRequest，调用 getResponse 反射执行服务方法
- *  2. ctx.writeAndFlush(response) 把 RpcResponse 交给 Pipeline 中的 RpcEncoder 编码后发回客户端
- *  3. exceptionCaught 处理连接层面的异常（解码失败、连接断开等），记录日志并关闭连接
- */
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+//- channelRead0()：Netty 自动调用，负责接收请求
+//- getResponse()：我们自己调用，负责执行业务
+//- exceptionCaught()：Netty 自动调用，负责处理 Pipeline 异常。
+
 @Slf4j
 public class NettyServerHandler
         extends SimpleChannelInboundHandler<RpcRequest> {
@@ -33,24 +22,75 @@ public class NettyServerHandler
     // 服务提供者：根据接口名称获取已经注册的服务对象
     private final ServiceProvider serviceProvider;
 
-    public NettyServerHandler(ServiceProvider serviceProvider) {
+    // 用于提交业务任务的线程池
+    private final Executor businessPool;
+
+    public NettyServerHandler(
+            ServiceProvider serviceProvider,
+            Executor businessPool) {
+
         this.serviceProvider = serviceProvider;
+        this.businessPool = businessPool;
     }
 
     /**
      * 收到客户端请求时，由 Netty 自动回调
      * 此时 request 已经经过 RpcDecoder 解码
      */
+//    @Override
+//    protected void channelRead0(ChannelHandlerContext ctx,
+//                                RpcRequest request) {
+//
+//        // 1. 根据请求调用对应的服务方法，获取响应结果
+//        RpcResponse response = getResponse(request);
+//
+//        // 2. 将响应交给 Pipeline 中的编码器
+//        // 编码成字节数据后，通过当前 Channel 发送给客户端
+//        ctx.writeAndFlush(response);
+//    }
+
+    // 业务执行线程池提交任务
+//    businessPool.execute(new Runnable() {
+//
+//        @Override
+//        public void run() {
+//
+//            RpcResponse response = getResponse(request);
+//
+//            ctx.writeAndFlush(response);
+//        }
+//    });
+
     @Override
-    protected void channelRead0(ChannelHandlerContext ctx,
-                                RpcRequest request) {
+    protected void channelRead0(
+            ChannelHandlerContext ctx,
+            RpcRequest request) {
 
-        // 1. 根据请求调用对应的服务方法，获取响应结果
-        RpcResponse response = getResponse(request);
+        // 当前执行线程：Netty Worker线程
+        log.info("收到RPC请求，方法：{}，当前线程：{}",
+                request.getMethodName(),
+                Thread.currentThread().getName());
 
-        // 2. 将响应交给 Pipeline 中的编码器
-        // 编码成字节数据后，通过当前 Channel 发送给客户端
-        ctx.writeAndFlush(response);
+        try {//try要写到外面，因为因为拒绝异常发生在提交任务的阶段。如果线程池拒绝了任务，里面的 run() 方法根本就不会执行。
+            // Worker线程负责提交任务
+            businessPool.execute(() -> {
+                // 以下代码由业务线程池中的线程执行
+                log.info("开始执行业务，方法：{}，当前线程：{}",
+                        request.getMethodName(),
+                        Thread.currentThread().getName());
+                // 根据请求反射调用真正的业务方法
+                RpcResponse response = getResponse(request);
+                // 将响应交给Netty进行编码和发送
+                ctx.writeAndFlush(response);
+            });
+        } catch (RejectedExecutionException e) {
+            // 线程池无法接收新任务，快速返回失败响应
+            log.warn("业务线程池拒绝请求，方法：{}",
+                    request.getMethodName());
+            RpcResponse response =
+                    RpcResponse.fail("服务端繁忙，请稍后再试");
+            ctx.writeAndFlush(response);
+        }
     }
 
     /**

@@ -73,6 +73,7 @@ public class NettyRpcClient implements RpcClient {
             channel = connectFuture.channel();
             // 准备接收响应的容器，CompletableFuture就是 Java 用来做异步编程的核心类
             CompletableFuture<RpcResponse> future = new CompletableFuture<>();
+            //channel的属性表.put("rpcResponseFuture", future);
             channel.attr(NettyClientHandler.RESPONSE_FUTURE).set(future);
             // 发送请求
             channel.writeAndFlush(request);
@@ -95,3 +96,16 @@ public class NettyRpcClient implements RpcClient {
         GROUP.shutdownGracefully();
     }
 }
+
+
+/**
+ * Channel A
+ * │
+ * ├── Pipeline
+ * │   ├── RpcDecoder
+ * │   ├── RpcEncoder
+ * │   └── NettyClientHandler
+ * │
+ * └── 属性
+ *     └── RESPONSE_FUTURE ──► CompletableFuture A（空盒子）
+ */

@@ -56,23 +56,16 @@ public class ClientProxy implements InvocationHandler {
         RpcResponse response = rpcClient.sendRequest(request);
 
         //处理异常
-        if (response == null || response.getCode() != RpcResponse.CODE_SUCCESS) {
-            log.error("RPC response is null or code is not success, response: {}", response);
-            throw new RuntimeException("RPC response is null or code is not success");
+        // 没有收到响应
+        if (response == null) {
+            throw new RuntimeException("RPC调用失败，未收到响应");
         }
-        //返回结果
+        // 服务端返回失败
+        if (response.getCode() != RpcResponse.CODE_SUCCESS) {
+            log.error("RPC调用失败，错误信息：{}", response.getMessage());
+            throw new RuntimeException(response.getMessage());
+        }
+        // 返回实际业务数据
         return response.getData();
     }
 }
-
-
-/**使用
- * RpcClient rpcClient = new SimpleSocketRpcClient("localhost", 8080);
- * ClientProxy clientProxy = new ClientProxy(rpcClient);
- *
- * UserService userService = clientProxy.getProxy(UserService.class);
- * // userService 不是真实实现类，是动态代理生成的假对象
- *
- * User user = userService.getUserById(123);
- * // 这行会进入 ClientProxy.invoke()
- */

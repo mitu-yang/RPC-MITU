@@ -9,25 +9,11 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import lombok.extern.slf4j.Slf4j;
 
-/**
- * v2.1：基于 Netty 的 RPC 服务端，实现和 v1 SimpleRpcServer 相同的 RpcServer 接口
- *
- * 和 v1 的对应关系：
- *   ServerSocket        -> ServerBootstrap + NioServerSocketChannel
- *   while(accept())     -> EventLoopGroup 自动接收连接
- *   线程池 + RequestHandler -> Pipeline 里的 NettyServerHandler
- *
- * 两个 EventLoopGroup 的分工：
- *  - bossGroup：专门负责 accept 新连接（通常 1 个线程就够）
- *  - workerGroup：负责已建立连接的读写（默认 CPU 核数 * 2 个线程）
- *
- * 启动流程：
- *  1. 创建 bossGroup（只负责 accept 新连接）和 workerGroup（负责已建立连接的读写）
- *  2. ServerBootstrap 绑定线程组、NioServerSocketChannel 和 NettyServerInitializer
- *  3. bind(port).sync() 绑定端口并同步等待启动完成
- *  4. serverChannel.closeFuture().sync() 阻塞 start() 线程，避免 start() 立刻返回
- *  5. 退出或异常时 stop() 关闭监听通道并优雅关闭两个线程组
- */
+//V2.2引入独立的业务线程池，使用有界队列和AbortPolicy
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
 @Slf4j
 public class NettyRpcServer implements RpcServer {
 
@@ -40,8 +26,11 @@ public class NettyRpcServer implements RpcServer {
     // Worker 线程组：负责已建立连接的数据读写
     private EventLoopGroup workerGroup;
 
-    // 服务端监听通道，用于监听端口、接收连接
+    // 服务端监听通道，用于监听端口、接收连接，它不是每个客户端对应的 Channel，而是服务端专门用于监听新连接的 Channel。
     private Channel serverChannel;
+
+    // 独立的业务线程池，所有客户端连接共享
+    private ThreadPoolExecutor businessPool;
 
     public NettyRpcServer(ServiceProvider serviceProvider) {
         this.serviceProvider = serviceProvider;
@@ -53,6 +42,19 @@ public class NettyRpcServer implements RpcServer {
         // 1. 创建两个事件循环线程组
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
+
+        // 创建独立的业务线程池
+        businessPool = new ThreadPoolExecutor(
+                3,                  // 核心线程数
+                5,                              // 最大线程数
+                60L,                            // 非核心线程空闲存活时间
+                TimeUnit.SECONDS,               // 时间单位
+                new ArrayBlockingQueue<>(10), // 有界阻塞队列
+                new ThreadPoolExecutor.AbortPolicy() // 拒绝策略
+        );
+        //阻塞队列：
+//        - offer()：队列满了，立即告诉线程池入队失败。
+//        - put()：队列满了，提交任务的线程一直等待，直到队列有空位。
 
         try {
             // 2. 创建服务端启动器
@@ -67,14 +69,15 @@ public class NettyRpcServer implements RpcServer {
 
                     // 为每个新建立的客户端连接初始化 Pipeline
                     .childHandler(
-                            new NettyServerInitializer(serviceProvider));
+                            new NettyServerInitializer(serviceProvider, businessPool));
 
             // 3. 绑定端口，并同步等待绑定完成
             ChannelFuture future = bootstrap.bind(port);
 
             // 提前保存 Channel，确保发生异常时也能够关闭
             serverChannel = future.channel();
-
+            //- future.channel()：获取服务端的监听通道，保存起来，方便后续管理和关闭。
+            //- future.sync()：阻塞当前线程，等待端口绑定操作完成。
             future.sync();
 
             log.info("Netty RPC 服务端启动成功，监听端口 {}", port);
@@ -108,6 +111,35 @@ public class NettyRpcServer implements RpcServer {
         if (serverChannel != null) {
             serverChannel.close();
         }
+//        为什么先关闭业务线程池，再关闭 Worker 线程？
+//
+//        因为业务线程可能还在执行：
+//        ctx.writeAndFlush(response);
+//        如果已经关闭了 Worker 线程组，就可能无法将结果发送回客户端。
+        // 4. 优雅关闭业务线程池
+        if (businessPool != null) {
+
+            // 不再接收新任务，继续执行已经提交的任务
+            businessPool.shutdown();
+
+            try {
+
+                // 最多等待5秒，让已提交的业务执行完成
+                if (!businessPool.awaitTermination(
+                        5, TimeUnit.SECONDS)) {
+
+                    // 超过5秒，尝试中断正在执行的任务
+                    businessPool.shutdownNow();
+                }
+
+            } catch (InterruptedException e) {
+
+                businessPool.shutdownNow();
+
+                // 恢复当前线程的中断标记
+                Thread.currentThread().interrupt();
+            }
+        }
 
         // 2. 优雅关闭 Boss 线程组
         if (bossGroup != null) {
@@ -118,5 +150,7 @@ public class NettyRpcServer implements RpcServer {
         if (workerGroup != null) {
             workerGroup.shutdownGracefully();
         }
+
+
     }
 }
