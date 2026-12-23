@@ -25,6 +25,14 @@ import com.mitu.rpc.common.serializer.SerializerType;
 import java.lang.reflect.Type;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.TimeoutException;
+
+import com.mitu.rpc.client.netty.ChannelProvider;
+import com.mitu.rpc.client.netty.PendingRequests;
+
+import java.net.InetSocketAddress;
+import java.util.concurrent.ExecutionException;
+
+
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
@@ -38,11 +46,16 @@ public class NettyRpcClient implements RpcClient {
     //与Socket socket = new Socket(host, port)类似。
     private static final Bootstrap BOOTSTRAP = new Bootstrap();
 
+    //新增加一个 ChannelProvider
+    private static final ChannelProvider CHANNEL_PROVIDER;
+
     static {
         // 指定线程组、Channel 类型（NIO 客户端用 NioSocketChannel）、每条连接的 Pipeline 初始化器
         BOOTSTRAP.group(GROUP)//使用哪个线程组？
                 .channel(NioSocketChannel.class)//基于 Java NIO 的 TCP 客户端通道
                 .handler(new NettyClientInitializer());//数据应该如何处理？
+        // 所有NettyRpcClient实例共享连接管理器
+        CHANNEL_PROVIDER = new ChannelProvider(BOOTSTRAP);
     }
 
     private final String host;
@@ -76,7 +89,6 @@ public class NettyRpcClient implements RpcClient {
 
     @Override
     public RpcResponse sendRequest(RpcRequest request) {
-        Channel channel = null;
         try {
             // 生成本次调用的请求ID
             long requestId = REQUEST_ID.incrementAndGet();
@@ -91,65 +103,69 @@ public class NettyRpcClient implements RpcClient {
                     .data(request)
                     .build();
 
-            // 建立连接
-            ChannelFuture connectFuture = BOOTSTRAP.connect(host, port).sync();
-            // 获取本次连接对应的 Channel
-            channel = connectFuture.channel();
+            InetSocketAddress address = new InetSocketAddress(host, port);
+            Channel channel = CHANNEL_PROVIDER.getChannel(address);
             // 准备接收响应的容器，CompletableFuture就是 Java 用来做异步编程的核心类
-            CompletableFuture<RpcMessage> future = new CompletableFuture<>();
             //channel的属性表.put("rpcResponseFuture", future);
-            channel.attr(NettyClientHandler.RESPONSE_FUTURE).set(future);
-            // 发送请求
-            channel.writeAndFlush(requestMessage)
-                    .addListener(writeFuture -> {
-                        if (!writeFuture.isSuccess()) {
-                            future.completeExceptionally(
-                                    writeFuture.cause()
-                            );
-                        }
-                    });
-            // 同步等待结果
-            RpcMessage responseMessage = future.get(3, TimeUnit.SECONDS);
-            //校验数据类型
-            if (responseMessage.getMessageType() != MessageType.RESPONSE) {
-                throw new IllegalStateException("收到的消息不是RPC响应");
+            PendingRequests pendingRequests =
+                    channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
+            CompletableFuture<RpcMessage> future = pendingRequests.register(requestId);
+            try{
+                // 检查连接状态
+                if (!channel.isActive()) {
+                    throw new IllegalStateException(
+                            "注册请求时连接已经关闭"
+                    );
+                }
+
+                // 发送请求
+                channel.writeAndFlush(requestMessage)
+                        .addListener(writeFuture -> {
+                            if (!writeFuture.isSuccess()) {
+                                future.completeExceptionally(
+                                        writeFuture.cause()
+                                );
+                            }
+                        });
+                // 同步等待结果，超时抛出异常，执行finally删除
+                RpcMessage responseMessage = future.get(3, TimeUnit.SECONDS);
+                //校验数据类型
+                if (responseMessage.getMessageType() != MessageType.RESPONSE) {
+                    throw new IllegalStateException("收到的消息不是RPC响应");
+                }
+                //校验请求编号
+                if (responseMessage.getRequestId() != requestId) {
+                    throw new IllegalStateException(
+                            "请求ID和响应ID不匹配"
+                    );
+                }
+                //检验序列化器编号
+                if (responseMessage.getSerializerType() != serializerType) {
+                    throw new IllegalStateException(
+                            "请求与响应序列化方式不一致"
+                    );
+                }
+                return (RpcResponse) responseMessage.getData();
             }
-            //校验请求编号
-            if (responseMessage.getRequestId() != requestId) {
-                throw new IllegalStateException(
-                        "请求ID和响应ID不匹配"
-                );
+            //发完接收完，就将这个请求删除
+            finally {
+                pendingRequests.remove(requestId, future);
             }
-            //检验序列化器编号
-            if (responseMessage.getSerializerType() != serializerType) {
-                throw new IllegalStateException(
-                        "请求与响应序列化方式不一致"
-                );
-            }
-            return (RpcResponse) responseMessage.getData();
         } catch (TimeoutException e) {
-
             return RpcResponse.fail("RPC调用超时，等待响应超过3秒");
-
         } catch (InterruptedException e) {
-
             Thread.currentThread().interrupt();
-
             return RpcResponse.fail("RPC调用被中断");
-
         } catch (Exception e) {
-
             log.error("RPC调用异常", e);
-
             return RpcResponse.fail("RPC调用失败：" + e.getMessage());
-        } finally {
-            if (channel != null) {
-                channel.close();
-            }
         }
     }
 
     public static void shutdown() {
+        // 1. 关闭所有缓存的长连接
+        CHANNEL_PROVIDER.closeAll();
+        // 2. 关闭客户端IO线程组
         GROUP.shutdownGracefully();
     }
 
@@ -165,6 +181,7 @@ public class NettyRpcClient implements RpcClient {
 
         return serializer.convert(value, targetType);
     }
+
 }
 
 

@@ -36,9 +36,7 @@ public class RpcDecoder
 
         // 3. 校验魔数
         short magic = in.readShort();
-
         if (magic != RpcProtocol.MAGIC) {
-
             throw new CorruptedFrameException(
                     "非法魔数"
             );
@@ -46,9 +44,7 @@ public class RpcDecoder
 
         // 4. 校验版本号
         byte version = in.readByte();
-
         if (version != RpcProtocol.VERSION) {
-
             throw new CorruptedFrameException(
                     "不支持的协议版本"
             );
