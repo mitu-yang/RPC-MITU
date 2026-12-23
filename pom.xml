@@ -17,6 +17,8 @@
         <logback.version>1.5.12</logback.version>
         <netty.version>4.1.142.Final</netty.version>
         <junit.version>5.11.3</junit.version>
+        <!-- v2.3 JSON 序列化器依赖的 Jackson 版本（2.x 稳定线，兼容 JDK 17） -->
+        <jackson.version>2.23.1</jackson.version>
     </properties>
 
     <dependencies>
@@ -52,6 +54,15 @@
             <artifactId>netty-all</artifactId>
             <version>${netty.version}</version>
         </dependency>
+
+
+        <!-- v2.3 新增 JSON 序列化器：只用 databind，它会把 core 和 annotations 传递依赖一起带进来 -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>${jackson.version}</version>
+        </dependency>
+
     </dependencies>
 
     <build>

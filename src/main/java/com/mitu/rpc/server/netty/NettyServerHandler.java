@@ -11,13 +11,21 @@ import java.lang.reflect.Method;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+
+import com.mitu.rpc.common.protocol.MessageType;
+import com.mitu.rpc.common.protocol.RpcMessage;
+
+import com.mitu.rpc.common.serializer.Serializer;
+import com.mitu.rpc.common.serializer.SerializerFactory;
+
+import java.lang.reflect.Type;
 //- channelRead0()：Netty 自动调用，负责接收请求
 //- getResponse()：我们自己调用，负责执行业务
 //- exceptionCaught()：Netty 自动调用，负责处理 Pipeline 异常。
 
 @Slf4j
 public class NettyServerHandler
-        extends SimpleChannelInboundHandler<RpcRequest> {
+        extends SimpleChannelInboundHandler<RpcMessage> {
 
     // 服务提供者：根据接口名称获取已经注册的服务对象
     private final ServiceProvider serviceProvider;
@@ -32,102 +40,128 @@ public class NettyServerHandler
         this.serviceProvider = serviceProvider;
         this.businessPool = businessPool;
     }
-
-    /**
-     * 收到客户端请求时，由 Netty 自动回调
-     * 此时 request 已经经过 RpcDecoder 解码
-     */
-//    @Override
-//    protected void channelRead0(ChannelHandlerContext ctx,
-//                                RpcRequest request) {
-//
-//        // 1. 根据请求调用对应的服务方法，获取响应结果
-//        RpcResponse response = getResponse(request);
-//
-//        // 2. 将响应交给 Pipeline 中的编码器
-//        // 编码成字节数据后，通过当前 Channel 发送给客户端
-//        ctx.writeAndFlush(response);
-//    }
-
-    // 业务执行线程池提交任务
-//    businessPool.execute(new Runnable() {
-//
-//        @Override
-//        public void run() {
-//
-//            RpcResponse response = getResponse(request);
-//
-//            ctx.writeAndFlush(response);
-//        }
-//    });
-
     @Override
     protected void channelRead0(
             ChannelHandlerContext ctx,
-            RpcRequest request) {
+            RpcMessage message) {
 
-        // 当前执行线程：Netty Worker线程
-        log.info("收到RPC请求，方法：{}，当前线程：{}",
+        // 1. 校验消息类型
+        if (message.getMessageType()
+                != MessageType.REQUEST) {
+            log.warn("服务端收到错误的消息类型");
+            ctx.close();
+            return;
+        }
+        // 2. 从协议消息中取出RpcRequest
+        RpcRequest request =
+                (RpcRequest) message.getData();
+        // 3. 取得客户端使用的序列化器
+        Serializer serializer =
+                SerializerFactory.getSerializer(
+                        message.getSerializerType()
+                );
+        log.info("收到RPC请求，方法：{}，请求ID：{}，线程：{}",
                 request.getMethodName(),
+                message.getRequestId(),
                 Thread.currentThread().getName());
-
-        try {//try要写到外面，因为因为拒绝异常发生在提交任务的阶段。如果线程池拒绝了任务，里面的 run() 方法根本就不会执行。
-            // Worker线程负责提交任务
+        try {
+            // 4. 提交给独立业务线程池
             businessPool.execute(() -> {
-                // 以下代码由业务线程池中的线程执行
-                log.info("开始执行业务，方法：{}，当前线程：{}",
+                log.info("开始执行业务，方法：{}，线程：{}",
                         request.getMethodName(),
                         Thread.currentThread().getName());
-                // 根据请求反射调用真正的业务方法
-                RpcResponse response = getResponse(request);
-                // 将响应交给Netty进行编码和发送
-                ctx.writeAndFlush(response);
+                // 5. 类型转换并反射调用
+                RpcResponse response = getResponse(request, serializer);
+                // 6. 包装成协议消息
+                RpcMessage responseMessage = buildResponse(message, response);
+                // 7. 发起响应写回
+                ctx.writeAndFlush(responseMessage);
             });
+
         } catch (RejectedExecutionException e) {
-            // 线程池无法接收新任务，快速返回失败响应
+
             log.warn("业务线程池拒绝请求，方法：{}",
                     request.getMethodName());
+
             RpcResponse response =
                     RpcResponse.fail("服务端繁忙，请稍后再试");
-            ctx.writeAndFlush(response);
+
+            // 失败响应同样必须包装成RpcMessage
+            ctx.writeAndFlush(
+                    buildResponse(message, response)
+            );
         }
     }
 
     /**
      * 根据请求内容，通过反射调用对应的服务方法
      */
-    private RpcResponse getResponse(RpcRequest request) {
+    private RpcResponse getResponse(
+            RpcRequest request,
+            Serializer serializer) {
 
         try {
-            // 1. 根据接口名称获取服务实现对象
-            // serviceProvider 找不到服务时会抛 IllegalArgumentException，由下面的 catch 统一兜底
-            Object service = serviceProvider.getService(
-                    request.getInterfaceName());
-
-            // 2. 根据方法名称和参数类型，获取对应的方法
+            // 1. 根据接口名获取真实服务实例
+            Object service =
+                    serviceProvider.getService(
+                            request.getInterfaceName()
+                    );
+            // 2. 查找需要调用的方法
             Method method = service.getClass().getMethod(
                     request.getMethodName(),
-                    request.getParamTypes());
+                    request.getParamTypes()
+            );
 
-            // 3. 通过反射调用方法，传入实际参数
+            // 3. 获取请求中的参数值
+            Object[] params = request.getParams();
+
+            // 4. 获取真实方法声明的参数类型
+            Type[] parameterTypes =
+                    method.getGenericParameterTypes();
+
+            // 5. 校验参数数量
+            int count = params == null ? 0 : params.length;
+
+            if (count != parameterTypes.length) {
+
+                throw new IllegalArgumentException(
+                        "RPC请求参数数量不匹配"
+                );
+            }
+
+            // 6. 将参数还原为声明的类型
+            if (params != null) {
+
+                for (int i = 0; i < params.length; i++) {
+
+                    params[i] = serializer.convert(
+                            params[i],
+                            parameterTypes[i]
+                    );
+                }
+            }
+
+            // 7. 根据转换后的参数进行反射调用
             Object result = method.invoke(
-                    service, request.getParams());
+                    service,
+                    params
+            );
 
-            // 4. 将执行结果封装成成功响应
+            // 8. 封装成功响应
             return RpcResponse.success(result);
 
         } catch (Exception e) {
 
-            // 统一兜底：服务不存在、方法不存在、业务方法抛出异常等都在这里处理
-            log.error("RPC 服务调用失败：{}.{}",
+            log.error("RPC服务调用失败：{}.{}",
                     request.getInterfaceName(),
-                    request.getMethodName(), e);
+                    request.getMethodName(),
+                    e);
 
-            // 将异常封装成失败响应，返回给客户端
-            return RpcResponse.fail("服务调用失败：" + e.getMessage());
+            return RpcResponse.fail(
+                    "服务调用失败：" + e.getMessage()
+            );
         }
     }
-
     /**
      * 连接或 Pipeline 中出现异常时回调
      */
@@ -141,5 +175,32 @@ public class NettyServerHandler
 
         // 关闭当前异常连接，释放资源
         ctx.close();
+    }
+
+
+    //封装响应的方法
+    private RpcMessage buildResponse(
+            RpcMessage requestMessage,
+            RpcResponse response) {
+
+        return RpcMessage.builder()
+
+                // 消息类型为响应
+                .messageType(MessageType.RESPONSE)
+
+                // 使用客户端请求时的序列化方式
+                .serializerType(
+                        requestMessage.getSerializerType()
+                )
+
+                // 原样返回请求ID
+                .requestId(
+                        requestMessage.getRequestId()
+                )
+
+                // 真正的业务响应数据
+                .data(response)
+
+                .build();
     }
 }

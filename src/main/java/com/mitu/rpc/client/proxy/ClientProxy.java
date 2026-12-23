@@ -66,6 +66,14 @@ public class ClientProxy implements InvocationHandler {
             throw new RuntimeException(response.getMessage());
         }
         // 返回实际业务数据
-        return response.getData();
+        // 如果方法没有返回值
+        if (method.getReturnType() == void.class) {
+            return null;
+        }
+        // 根据接口声明的返回值类型还原对象
+        return rpcClient.convertResult(
+                response.getData(),
+                method.getGenericReturnType()
+        );
     }
 }

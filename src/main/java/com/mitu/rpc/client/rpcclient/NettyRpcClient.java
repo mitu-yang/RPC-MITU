@@ -15,26 +15,16 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-/**
- * v2.1：基于 Netty 的客户端通信实现，替代 v1 的 SimpleSocketRpcClient
- *
- * 和 v1 的区别：
- *  - 不再自己 new Socket / ObjectOutputStream / ObjectInputStream
- *  - 通过 Bootstrap.connect() 建立连接，写数据用 channel.writeAndFlush(request)
- *  - 响应由 NettyClientHandler 回调，通过 Channel 上挂的 CompletableFuture 拿回来
- *
- * 和 v1 相同的地方：
- *  - 仍然实现 RpcClient 接口，所以 ClientProxy 一行都不用改
- *  - 仍然是"一次调用新建一条连接、收到响应就关闭"（连接复用/长连接放到后面版本）
- *
- * 发送流程：
- *  1. BOOTSTRAP.connect(host, port).sync() 建立连接，拿到本次连接的 Channel
- *  2. 创建 CompletableFuture 并挂到 Channel 属性上（必须在 writeAndFlush 之前挂好，否则响应先回来就取不到了）
- *  3. channel.writeAndFlush(request) 发送请求
- *  4. future.get(3, TimeUnit.SECONDS) 同步等待 NettyClientHandler 回调写入的响应
- *  5. finally 中关闭 Channel，避免连接泄漏
- *  6. 出错时不抛异常，返回 RpcResponse.fail("...")，让上层 ClientProxy 统一按 code 判断
- */
+import com.mitu.rpc.common.protocol.MessageType;
+import com.mitu.rpc.common.protocol.RpcMessage;
+
+import com.mitu.rpc.common.serializer.Serializer;
+import com.mitu.rpc.common.serializer.SerializerFactory;
+import com.mitu.rpc.common.serializer.SerializerType;
+
+import java.lang.reflect.Type;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeoutException;
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
@@ -58,42 +48,122 @@ public class NettyRpcClient implements RpcClient {
     private final String host;
     private final int port;
 
+    // 当前客户端使用的序列化器编号
+    private final byte serializerType;
+
+    // 当前客户端使用的序列化器实例
+    private final Serializer serializer;
+
+    // 请求ID生成器
+    private static final AtomicLong REQUEST_ID =
+            new AtomicLong(0);
+
+    // 默认使用JDK原生序列化
     public NettyRpcClient(String host, int port) {
+        this(host, port, SerializerType.JDK);
+    }
+    // 支持调用者指定序列化方式
+    public NettyRpcClient(
+            String host,
+            int port,
+            byte serializerType) {
+
         this.host = host;
         this.port = port;
+        this.serializerType = serializerType;
+        this.serializer = SerializerFactory.getSerializer(serializerType);
     }
 
     @Override
     public RpcResponse sendRequest(RpcRequest request) {
         Channel channel = null;
         try {
+            // 生成本次调用的请求ID
+            long requestId = REQUEST_ID.incrementAndGet();
+            RpcMessage requestMessage = RpcMessage.builder()
+                    // 指定当前消息为RPC请求
+                    .messageType(MessageType.REQUEST)
+                    // 指定序列化方式
+                    .serializerType(serializerType)
+                    // 当前请求的编号
+                    .requestId(requestId)
+                    // 实际业务请求
+                    .data(request)
+                    .build();
+
             // 建立连接
             ChannelFuture connectFuture = BOOTSTRAP.connect(host, port).sync();
             // 获取本次连接对应的 Channel
             channel = connectFuture.channel();
             // 准备接收响应的容器，CompletableFuture就是 Java 用来做异步编程的核心类
-            CompletableFuture<RpcResponse> future = new CompletableFuture<>();
+            CompletableFuture<RpcMessage> future = new CompletableFuture<>();
             //channel的属性表.put("rpcResponseFuture", future);
             channel.attr(NettyClientHandler.RESPONSE_FUTURE).set(future);
             // 发送请求
-            channel.writeAndFlush(request);
+            channel.writeAndFlush(requestMessage)
+                    .addListener(writeFuture -> {
+                        if (!writeFuture.isSuccess()) {
+                            future.completeExceptionally(
+                                    writeFuture.cause()
+                            );
+                        }
+                    });
             // 同步等待结果
-            return future.get(3, TimeUnit.SECONDS);
+            RpcMessage responseMessage = future.get(3, TimeUnit.SECONDS);
+            //校验数据类型
+            if (responseMessage.getMessageType() != MessageType.RESPONSE) {
+                throw new IllegalStateException("收到的消息不是RPC响应");
+            }
+            //校验请求编号
+            if (responseMessage.getRequestId() != requestId) {
+                throw new IllegalStateException(
+                        "请求ID和响应ID不匹配"
+                );
+            }
+            //检验序列化器编号
+            if (responseMessage.getSerializerType() != serializerType) {
+                throw new IllegalStateException(
+                        "请求与响应序列化方式不一致"
+                );
+            }
+            return (RpcResponse) responseMessage.getData();
+        } catch (TimeoutException e) {
+
+            return RpcResponse.fail("RPC调用超时，等待响应超过3秒");
+
+        } catch (InterruptedException e) {
+
+            Thread.currentThread().interrupt();
+
+            return RpcResponse.fail("RPC调用被中断");
+
         } catch (Exception e) {
-            log.error("NettyRpcClient sendRequest exception", e);
-            return RpcResponse.fail(e.getMessage());
+
+            log.error("RPC调用异常", e);
+
+            return RpcResponse.fail("RPC调用失败：" + e.getMessage());
         } finally {
             if (channel != null) {
                 channel.close();
             }
         }
     }
-    /**
-     * 关闭客户端线程组：Netty 的 EventLoop 线程默认不是守护线程，
-     * 不关闭的话 main 方法跑完 JVM 也不会退出（测试结束记得调一次）
-     */
+
     public static void shutdown() {
         GROUP.shutdownGracefully();
+    }
+
+    //将结果转换为实际需要的类型
+    @Override
+    public Object convertResult(
+            Object value,
+            Type targetType) {
+
+        if (value == null) {
+            return null;
+        }
+
+        return serializer.convert(value, targetType);
     }
 }
 
