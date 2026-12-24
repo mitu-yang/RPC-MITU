@@ -19,6 +19,10 @@ import com.mitu.rpc.common.serializer.Serializer;
 import com.mitu.rpc.common.serializer.SerializerFactory;
 
 import java.lang.reflect.Type;
+
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
+
 //- channelRead0()：Netty 自动调用，负责接收请求
 //- getResponse()：我们自己调用，负责执行业务
 //- exceptionCaught()：Netty 自动调用，负责处理 Pipeline 异常。
@@ -45,17 +49,34 @@ public class NettyServerHandler
             ChannelHandlerContext ctx,
             RpcMessage message) {
 
-        // 1. 校验消息类型
+        // 收到客户端心跳请求
+        if (message.getMessageType() == MessageType.HEARTBEAT_REQUEST) {
+            log.info("服务端收到心跳PING，ChannelId={}", ctx.channel().id().asShortText());
+            // 创建心跳响应
+            RpcMessage heartbeatResponse = RpcMessage.heartbeatResponse();
+            // 通过原来的连接直接返回
+            ctx.writeAndFlush(heartbeatResponse)
+                    .addListener(future -> {
+                        if (!future.isSuccess()) {
+                            log.warn("服务端心跳响应发送失败", future.cause());
+                            ctx.close();
+                        }
+                    });
+            // 心跳处理完成，不继续执行业务逻辑
+            return;
+        }
+
+        // 2. 校验消息类型
         if (message.getMessageType()
                 != MessageType.REQUEST) {
             log.warn("服务端收到错误的消息类型");
             ctx.close();
             return;
         }
-        // 2. 从协议消息中取出RpcRequest
+        // 3. 从协议消息中取出RpcRequest
         RpcRequest request =
                 (RpcRequest) message.getData();
-        // 3. 取得客户端使用的序列化器
+        // 4. 取得客户端使用的序列化器
         Serializer serializer =
                 SerializerFactory.getSerializer(
                         message.getSerializerType()
@@ -65,16 +86,16 @@ public class NettyServerHandler
                 message.getRequestId(),
                 Thread.currentThread().getName());
         try {
-            // 4. 提交给独立业务线程池
+            // 5. 提交给独立业务线程池
             businessPool.execute(() -> {
                 log.info("开始执行业务，方法：{}，线程：{}",
                         request.getMethodName(),
                         Thread.currentThread().getName());
-                // 5. 类型转换并反射调用
+                // 6. 类型转换并反射调用
                 RpcResponse response = getResponse(request, serializer);
-                // 6. 包装成协议消息
+                // 7. 包装成协议消息
                 RpcMessage responseMessage = buildResponse(message, response);
-                // 7. 发起响应写回
+                // 8. 发起响应写回
                 ctx.writeAndFlush(responseMessage);
             });
 
@@ -203,4 +224,31 @@ public class NettyServerHandler
 
                 .build();
     }
+
+    //处理服务端的空闲读事件
+    @Override
+    public void userEventTriggered(
+            ChannelHandlerContext ctx,
+            Object evt) throws Exception {
+
+        // 服务端长时间没有收到客户端消息
+        if (evt instanceof IdleStateEvent event
+                && event.state() == IdleState.READER_IDLE) {
+
+            log.warn("服务端长时间未收到客户端消息，关闭连接，"
+                            + "ChannelId={}，客户端地址={}",
+                    ctx.channel().id().asShortText(),
+                    ctx.channel().remoteAddress());
+
+            // 只关闭当前发生读空闲的连接
+            ctx.close();
+
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
+
+
+
+
 }

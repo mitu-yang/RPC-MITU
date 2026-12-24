@@ -122,9 +122,7 @@ public class NettyRpcClient implements RpcClient {
                 channel.writeAndFlush(requestMessage)
                         .addListener(writeFuture -> {
                             if (!writeFuture.isSuccess()) {
-                                future.completeExceptionally(
-                                        writeFuture.cause()
-                                );
+                                future.completeExceptionally(writeFuture.cause());
                             }
                         });
                 // 同步等待结果，超时抛出异常，执行finally删除

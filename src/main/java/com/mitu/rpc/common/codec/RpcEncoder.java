@@ -17,11 +17,16 @@ public class RpcEncoder
             RpcMessage msg,
             ByteBuf out) throws Exception {
 
-        // 1. 获取指定的序列化器
-        Serializer serializer = SerializerFactory.getSerializer(msg.getSerializerType());
-
-        // 2. 只序列化业务数据
-        byte[] body = serializer.serialize(msg.getData());
+        byte[] body;
+        // 心跳消息不需要序列化
+        if (msg.isHeartbeat()) {
+            body = new byte[0];
+        } else {
+            // 普通RPC消息按照指定方式序列化
+            Serializer serializer = SerializerFactory.getSerializer(msg.getSerializerType());
+            // 将data字段序列化
+            body = serializer.serialize(msg.getData());
+        }
 
         // 3. 检查消息体长度
         if (body.length > RpcProtocol.MAX_BODY_LENGTH) {

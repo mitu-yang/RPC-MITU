@@ -45,7 +45,7 @@ public class PendingRequests {
 
     public void failAll(Throwable cause) {
         pending.forEach((requestId, future) -> {
-            // 只有成功移除的线程负责完成Future
+            // 只有成功移除的线程负责完成Future，存在的才能唤醒
             if (pending.remove(requestId, future)) {
                 //1. Future 被标记为异常完成。
                 //2. 正在执行 future.get() 的线程被唤醒。

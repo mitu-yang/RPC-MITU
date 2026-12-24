@@ -15,8 +15,7 @@ import io.netty.handler.codec.CorruptedFrameException;
 import java.io.ByteArrayInputStream;
 import java.io.ObjectInputStream;
 import java.util.List;
-public class RpcDecoder
-        extends ByteToMessageDecoder {
+public class RpcDecoder extends ByteToMessageDecoder {
 
     @Override
     protected void decode(
@@ -49,7 +48,6 @@ public class RpcDecoder
                     "不支持的协议版本"
             );
         }
-
         // 5. 读取消息类型
         byte messageType = in.readByte();
 
@@ -62,9 +60,25 @@ public class RpcDecoder
         // 8. 读取消息体长度
         int bodyLength = in.readInt();
 
+        // 判断是否为心跳消息
+        if (messageType == MessageType.HEARTBEAT_REQUEST || messageType == MessageType.HEARTBEAT_RESPONSE) {
+            // 心跳消息必须没有消息体，并使用保留字段值
+            if (bodyLength != 0 || requestId != 0L || serializerType != 0) {
+                throw new CorruptedFrameException("非法心跳消息");
+            }
+            RpcMessage heartbeat;
+            if (messageType == MessageType.HEARTBEAT_REQUEST) {
+                heartbeat = RpcMessage.heartbeatRequest();
+            } else {
+                heartbeat = RpcMessage.heartbeatResponse();
+            }
+            // 交给后面的Handler处理
+            out.add(heartbeat);
+            // 心跳消息解析完成
+            return;
+        }
         // 9. 校验消息长度
-        if (bodyLength <= 0 ||
-                bodyLength > RpcProtocol.MAX_BODY_LENGTH) {
+        if (bodyLength <= 0 || bodyLength > RpcProtocol.MAX_BODY_LENGTH) {
 
             throw new CorruptedFrameException(
                     "非法消息长度"

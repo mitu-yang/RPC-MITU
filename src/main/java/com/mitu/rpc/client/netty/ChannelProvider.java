@@ -18,9 +18,8 @@ public final class ChannelProvider {
 //    ├── 连接成功
 //    └── 连接失败
 //    如果缓存保存的是 ChannelFuture，我们就可以将正在建立中的连接也缓存起来。
-    private final ConcurrentHashMap<
-            InetSocketAddress, ChannelFuture//	表示连接操作及其结果，可以获取到Channel
-            > channels = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<InetSocketAddress, ChannelFuture>//	表示连接操作及其结果，可以获取到Channel
+            channels = new ConcurrentHashMap<>();
 
     private boolean closed;
 
@@ -41,10 +40,14 @@ public final class ChannelProvider {
 
         // 2. 查询连接缓存
         ChannelFuture cached = channels.get(address);
+        //cached.isDone()	连接操作是否已经完成（成功或失败）
+        //cached.cause()	获取连接失败的原因
+        //cached.channel()	获取真正的 Channel
+        //cached.sync()	阻塞等待连接操作完成
+        //cached.addListener()	连接完成后执行回调
 
         // 3. 如果连接正在建立，直接复用本次建连操作
         if (cached != null && !cached.isDone()) {
-
             return cached;
         }
 
@@ -81,6 +84,7 @@ public final class ChannelProvider {
         });
 
         // 8. 监听Channel关闭事件
+        //将来这条 Channel 关闭完成后，帮我执行下面的代码。
         created.channel().closeFuture().addListener(future -> {
 
             channels.remove(address, created);

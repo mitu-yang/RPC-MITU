@@ -4,21 +4,32 @@ import com.mitu.rpc.common.codec.RpcDecoder;
 import com.mitu.rpc.common.codec.RpcEncoder;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.EventLoop;
 import io.netty.channel.socket.SocketChannel;
 
-/**
- * 客户端 Pipeline 初始化器：每建立一条到服务端的连接，就调用一次 initChannel
- *
- * 装配和服端对称的流水线：
- *   发送 RpcRequest -> RpcEncoder(对象变字节) -> 网络
- *   收到字节 -> RpcDecoder(字节变 RpcResponse) -> NettyClientHandler
- */
+import com.mitu.rpc.common.protocol.HeartbeatConfig;
+import io.netty.handler.timeout.IdleStateHandler;
+
+import java.util.concurrent.TimeUnit;
 public class NettyClientInitializer extends ChannelInitializer<SocketChannel> {
     @Override
     protected void initChannel(SocketChannel ch) {
         ChannelPipeline pipeline = ch.pipeline();
         // 1. 入站解码器：把服务端返回的字节反序列化成 RpcResponse
         pipeline.addLast(new RpcDecoder());
+
+        // 2. 检测客户端读空闲
+        //IdleStateHandler 只负责检测空闲状态并产生事件，而 NettyClientHandler 负责接收这个事件并执行具体操作。
+        //特别注意：一个 IO 线程（EventLoop）可以管理多个 Channel，并负责这些 Channel 的网络事件处理，包括心跳检测、触发事件和发送心跳请求。
+        pipeline.addLast(
+                new IdleStateHandler(
+                        HeartbeatConfig.CLIENT_READER_IDLE_SECONDS,
+                        0,
+                        0,
+                        TimeUnit.SECONDS
+                )
+        );
+
         // 2. 出站编码器：把客户端发出的 RpcRequest 序列化成字节
         pipeline.addLast(new RpcEncoder());
         // 3. 客户端业务处理器：收到响应后交给等待的调用方
