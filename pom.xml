@@ -19,6 +19,8 @@
         <junit.version>5.11.3</junit.version>
         <!-- v2.3 JSON 序列化器依赖的 Jackson 版本（2.x 稳定线，兼容 JDK 17） -->
         <jackson.version>2.23.1</jackson.version>
+        <!-- v3.0 服务注册与发现 -->
+        <curator.version>5.9.0</curator.version>
     </properties>
 
     <dependencies>
@@ -61,6 +63,20 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
+        </dependency>
+
+        <!-- ZooKeeper 客户端框架 -->
+        <dependency>
+            <groupId>org.apache.curator</groupId>
+            <artifactId>curator-framework</artifactId>
+            <version>${curator.version}</version>
+        </dependency>
+
+        <!-- Curator 服务注册与发现组件 -->
+        <dependency>
+            <groupId>org.apache.curator</groupId>
+            <artifactId>curator-x-discovery</artifactId>
+            <version>${curator.version}</version>
         </dependency>
 
     </dependencies>

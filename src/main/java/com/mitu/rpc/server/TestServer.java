@@ -1,5 +1,6 @@
 package com.mitu.rpc.server;
 
+import com.mitu.rpc.common.registry.zk.ZkRegistry;
 import com.mitu.rpc.common.service.UserService;
 import com.mitu.rpc.common.service.impl.UserServiceImpl;
 import lombok.extern.slf4j.Slf4j;
@@ -12,15 +13,27 @@ import lombok.extern.slf4j.Slf4j;
 public class TestServer {
 
     public static void main(String[] args) {
-        // 1. 注册本地服务
-        ServiceProvider serviceProvider = new ServiceProvider();
-        //接口全限定名，服务实现类
-        serviceProvider.register(UserService.class, new UserServiceImpl());
 
-        // 2. 启动 RPC 服务端，监听 9999
-        // v1 原生 Socket 版：RpcServer server = new SimpleRpcServer(serviceProvider);
-        RpcServer server = new NettyRpcServer(serviceProvider);
-        log.info("正在启动 RPC 服务端，端口 9999 ...");
-        server.start(9999);
+        try (ZkRegistry registry = new ZkRegistry("127.0.0.1:2181")) {
+
+            // 1. 创建本地服务注册表
+            ServiceProvider serviceProvider =
+                    new ServiceProvider();
+            // 2. 注册本地服务对象
+            serviceProvider.register(
+                    UserService.class,
+                    new UserServiceImpl()
+            );
+            // 3. 创建支持ZooKeeper注册的RPC服务端
+            RpcServer server = new NettyRpcServer(
+                            serviceProvider,
+                            registry,
+                            "127.0.0.1"
+                    );
+            // 4. 启动服务端
+            server.start(9999);
+        } catch (Exception e) {
+            log.error("RPC服务端启动失败", e);
+        }
     }
 }

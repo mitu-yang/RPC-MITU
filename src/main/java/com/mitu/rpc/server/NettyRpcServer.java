@@ -14,11 +14,21 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+
+import com.mitu.rpc.common.registry.ServiceRegistry;
+
+import java.net.InetSocketAddress;
 @Slf4j
 public class NettyRpcServer implements RpcServer {
 
     // 服务提供者：负责保存和获取已经注册的服务对象
     private final ServiceProvider serviceProvider;
+
+    // 远程服务注册中心
+    private final ServiceRegistry serviceRegistry;
+
+    // 对外提供服务的IP地址
+    private final String host;
 
     // Boss 线程组：负责监听端口、接收客户端连接
     private EventLoopGroup bossGroup;
@@ -32,8 +42,19 @@ public class NettyRpcServer implements RpcServer {
     // 独立的业务线程池，所有客户端连接共享
     private ThreadPoolExecutor businessPool;
 
+    // 保留原来的直连模式
     public NettyRpcServer(ServiceProvider serviceProvider) {
+        this(serviceProvider, null, "127.0.0.1");
+    }
+    // 使用注册中心模式
+    public NettyRpcServer(
+            ServiceProvider serviceProvider,
+            ServiceRegistry serviceRegistry,
+            String host
+    ) {
         this.serviceProvider = serviceProvider;
+        this.serviceRegistry = serviceRegistry;
+        this.host = host;
     }
 
     @Override
@@ -79,8 +100,18 @@ public class NettyRpcServer implements RpcServer {
             //- future.channel()：获取服务端的监听通道，保存起来，方便后续管理和关闭。
             //- future.sync()：阻塞当前线程，等待端口绑定操作完成。
             future.sync();
+            // 3. 注册服务到注册中心
+            if (serviceRegistry != null) {
+                // 获取实际绑定的端口
+                InetSocketAddress localAddress = (InetSocketAddress) serverChannel.localAddress();//可以直接获取 Netty 实际绑定成功的端口。
+                InetSocketAddress serviceAddress = new InetSocketAddress(host, localAddress.getPort());
 
-            log.info("Netty RPC 服务端启动成功，监听端口 {}", port);
+                // 获取所有本地服务名称并逐个注册
+                for (String serviceName : serviceProvider.getServiceNames()) {
+                    serviceRegistry.register(serviceName, serviceAddress
+                    );
+                }
+            }
 
             // 4. 阻塞当前启动线程，等待服务端监听通道关闭
             // 不会阻塞 bossGroup 和 workerGroup 中的线程

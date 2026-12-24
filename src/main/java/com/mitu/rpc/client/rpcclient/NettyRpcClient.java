@@ -32,6 +32,9 @@ import com.mitu.rpc.client.netty.PendingRequests;
 import java.net.InetSocketAddress;
 import java.util.concurrent.ExecutionException;
 
+import com.mitu.rpc.common.registry.ServiceDiscovery;
+
+import java.util.List;
 
 @Slf4j
 public class NettyRpcClient implements RpcClient {
@@ -58,8 +61,8 @@ public class NettyRpcClient implements RpcClient {
         CHANNEL_PROVIDER = new ChannelProvider(BOOTSTRAP);
     }
 
-    private final String host;
-    private final int port;
+    // 服务发现组件
+    private final ServiceDiscovery serviceDiscovery;
 
     // 当前客户端使用的序列化器编号
     private final byte serializerType;
@@ -71,18 +74,45 @@ public class NettyRpcClient implements RpcClient {
     private static final AtomicLong REQUEST_ID =
             new AtomicLong(0);
 
-    // 默认使用JDK原生序列化
-    public NettyRpcClient(String host, int port) {
+
+    //构造方法的调用顺序：
+    //调用 NettyRpcClient(host, port)
+    //             ↓
+    //this(host, port, SerializerType.JDK)
+    //             ↓
+    //调用 NettyRpcClient(host, port, serializerType)
+    //             ↓
+    //初始化 host、port、serializerType
+    //             ↓
+    //继续调用下一个构造方法
+
+    // 1. 直连模式，默认JDK序列化
+    public NettyRpcClient(
+            String host,
+            int port
+    ) {
         this(host, port, SerializerType.JDK);
     }
-    // 支持调用者指定序列化方式
+    // 2. 直连模式，指定序列化方式
     public NettyRpcClient(
             String host,
             int port,
-            byte serializerType) {
-
-        this.host = host;
-        this.port = port;
+            byte serializerType
+    ) {
+        this(serviceName -> List.of(new InetSocketAddress(host, port)), serializerType);
+    }
+    // 3. 注册中心模式，默认JDK序列化
+    public NettyRpcClient(
+            ServiceDiscovery serviceDiscovery
+    ) {
+        this(serviceDiscovery, SerializerType.JDK);
+    }
+    // 4. 注册中心模式，指定序列化方式
+    public NettyRpcClient(
+            ServiceDiscovery serviceDiscovery,
+            byte serializerType
+    ) {
+        this.serviceDiscovery = serviceDiscovery;
         this.serializerType = serializerType;
         this.serializer = SerializerFactory.getSerializer(serializerType);
     }
@@ -103,12 +133,29 @@ public class NettyRpcClient implements RpcClient {
                     .data(request)
                     .build();
 
-            InetSocketAddress address = new InetSocketAddress(host, port);
+            // 1. 从RpcRequest中获取接口全限定名
+            String serviceName = request.getInterfaceName();
+
+            // 2. 从注册中心查询服务地址
+            List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName);
+
+            // 3. 检查是否存在可用地址
+            if (addresses == null || addresses.isEmpty()) {
+                throw new IllegalStateException("没有可用的服务实例：" + serviceName);
+            }
+
+            // 4. v3.0暂时选择第一个地址
+            InetSocketAddress address = addresses.get(0);
+            log.info(
+                    "发现服务，服务名称={}，选中地址={}",
+                    serviceName,
+                    address
+            );
+            // 5. 获取或复用已有长连接
             Channel channel = CHANNEL_PROVIDER.getChannel(address);
             // 准备接收响应的容器，CompletableFuture就是 Java 用来做异步编程的核心类
             //channel的属性表.put("rpcResponseFuture", future);
-            PendingRequests pendingRequests =
-                    channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
+            PendingRequests pendingRequests = channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
             CompletableFuture<RpcMessage> future = pendingRequests.register(requestId);
             try{
                 // 检查连接状态

@@ -1,6 +1,7 @@
 package com.mitu.rpc.server;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -16,6 +17,8 @@ public class ServiceProvider {
     // value = 接口实现类实例（如 UserServiceImpl 对象）
     // 用 ConcurrentHashMap 而不是 HashMap：服务端是多线程处理请求的，
     // 可能一边注册服务、一边有请求在查服务，需要保证并发安全
+    //服务端收到 RPC 请求之后，应该调用本地哪个 Java 对象？
+    //而ZooKeeper 注册中心，客户端想调用 UserService 时，应该连接哪台服务器？
     private final Map<String, Object> serviceMap = new ConcurrentHashMap<>();
 
     /**
@@ -47,4 +50,16 @@ public class ServiceProvider {
         }
         return service;
     }
+
+    /**
+     * 获取当前服务端已经注册的所有服务名称
+     */
+    public Set<String> getServiceNames() {
+        return Set.copyOf(serviceMap.keySet());
+    }
+
+
+
+
+
 }
