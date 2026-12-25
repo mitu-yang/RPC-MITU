@@ -17,7 +17,6 @@ public class TestClient {
     public static void main(String[] args) {
 
         try (ZkRegistry registry = new ZkRegistry("127.0.0.1:2181")) {
-
             // 1. 创建支持服务发现的RPC客户端
             NettyRpcClient rpcClient =
                     new NettyRpcClient(registry);

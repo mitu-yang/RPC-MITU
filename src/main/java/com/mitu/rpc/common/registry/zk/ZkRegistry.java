@@ -19,6 +19,15 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+
+//增加服务缓存容器
+import org.apache.curator.x.discovery.ServiceCache;
+import org.apache.curator.x.discovery.details.ServiceCacheListener;
+import org.apache.curator.framework.state.ConnectionState;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+
 @Slf4j
 public class ZkRegistry implements
         ServiceRegistry,
@@ -37,6 +46,11 @@ public class ZkRegistry implements
     //Java 不能同时通过普通 import 引入两个同名类型，所以这里对 Curator 的类型使用全限定名。
     // Curator 提供的服务注册与发现组件
     private final org.apache.curator.x.discovery.ServiceDiscovery<String> discovery;
+
+    // 服务名称 -> 对应的本地服务实例缓存
+    private final Map<String, ServiceCache<String>> serviceCaches = new ConcurrentHashMap<>();
+    // 注册中心是否已经关闭
+    private volatile boolean closed = false;
 
     public ZkRegistry(String connectString)
             throws Exception {
@@ -109,47 +123,160 @@ public class ZkRegistry implements
     }
     @Override
     public List<InetSocketAddress> discover(String serviceName) throws Exception {
-        // 1. 查询指定服务的所有实例
-        Collection<ServiceInstance<String>> instances = discovery.queryForInstances(serviceName);
-        // 2. 判断是否存在可用服务
+        // 1. 获取或者创建当前服务对应的缓存
+        ServiceCache<String> cache = getOrCreateServiceCache(serviceName);
+
+        // 2. 从本地缓存中获取服务实例
+        List<ServiceInstance<String>> instances = cache.getInstances();
+
+        // 3. 判断当前是否存在服务实例
         if (instances.isEmpty()) {
             throw new IllegalStateException(
                     "未找到可用服务：" + serviceName
             );
         }
-        // 3. 将服务实例转换为网络地址
-        List<InetSocketAddress> addresses =
-                instances.stream()
-                        //map() 的作用是：把集合中的每个元素转换成另一种类型。
-                        .map(instance ->
-                                new InetSocketAddress(instance.getAddress(), instance.getPort())
-                        )
-                        // 去除重复地址
-                        .distinct()
-                        // 当前版本固定地址顺序
-                        .sorted(
-                                Comparator.comparing(InetSocketAddress::getHostString)
-                                        .thenComparingInt(InetSocketAddress::getPort)
-                        )
-                        .toList();
-        log.info("服务发现成功，服务名称={}，地址列表={}", serviceName, addresses);
+        // 4. 将服务实例转换为网络地址列表
+        List<InetSocketAddress> addresses = toAddresses(instances);
+
+        // 5. 返回地址列表
         return addresses;
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        // 1. 防止重复关闭
+        if (closed) {return;}
+        closed = true;
+
+        // 2. 关闭所有服务缓存
+        serviceCaches.values().forEach(cache -> {
+            try {cache.close();
+            } catch (Exception e) {
+                log.error("关闭服务缓存失败", e);
+            }
+        });
+        // 3. 清空本地缓存
+        serviceCaches.clear();
+        // 4. 关闭服务发现组件
         try {
-            // 关闭服务发现组件，注销已注册的服务
             discovery.close();
         } catch (Exception e) {
             log.error("关闭服务发现组件失败", e);
         } finally {
-            // 关闭ZooKeeper客户端
+            // 5. 关闭 ZooKeeper 客户端
             client.close();
         }
-        log.info("ZooKeeper客户端已关闭");
     }
 
+    /**
+     * 将Curator的服务实例转换为网络地址列表
+     */
+    private List<InetSocketAddress> toAddresses(Collection<ServiceInstance<String>> instances) {
+        return instances.stream()
+                // 将ServiceInstance转换成InetSocketAddress
+                .map(instance ->
+                        new InetSocketAddress(
+                                instance.getAddress(),
+                                instance.getPort()
+                        )
+                )
+                // 去除重复的服务地址
+                .distinct()
+                // 保持v3.0版本原来的排序方式
+                .sorted(
+                        Comparator.comparing(
+                                InetSocketAddress::getHostString
+                        ).thenComparingInt(
+                                InetSocketAddress::getPort
+                        )
+                )
+                .toList();
+    }
+
+    /**
+     * 为指定服务创建本地缓存并注册监听器
+     */
+    private ServiceCache<String> createServiceCache(String serviceName) throws Exception {
+        // 1. 创建指定服务对应的缓存，这个 ServiceCache 将负责维护下面路径的实例变化。
+        ServiceCache<String> cache = discovery.serviceCacheBuilder()
+                        // 指定需要监听的服务名称
+                        .name(serviceName)
+                        .build();
+        // 2. 添加缓存监听器
+        cache.addListener(new ServiceCacheListener() {
+            // 服务实例发生变化时触发
+            @Override
+            public void cacheChanged() {
+                List<InetSocketAddress> addresses = toAddresses(cache.getInstances());
+                log.info(
+                        "服务实例发生变化，服务名称={}，最新地址列表={}，线程={}",
+                        serviceName,
+                        addresses,
+                        Thread.currentThread().getName()
+                );
+            }
+
+            // ZooKeeper连接状态发生变化时触发
+            @Override
+            public void stateChanged(CuratorFramework client, ConnectionState newState) {
+                log.info(
+                        "ZooKeeper连接状态发生变化，服务名称={}，状态={}，线程={}",
+                        serviceName,
+                        newState,
+                        Thread.currentThread().getName()
+                );
+            }
+        });
+
+        try {
+            // 3. 启动缓存，获取初始化完成通知
+            CountDownLatch initialized = cache.startImmediate();
+            // 4. 最多等待5秒，等待首次缓存初始化
+            boolean ready = initialized.await(5, TimeUnit.SECONDS);
+            if (!ready) {
+                throw new IllegalStateException("服务缓存初始化超时：" + serviceName);
+            }
+            log.info("服务缓存初始化完成，服务名称={}，地址列表={}",
+                    serviceName, toAddresses(cache.getInstances())
+            );
+            // 5. 初始化成功，返回缓存
+            return cache;
+        } catch (Exception e) {
+            // 初始化失败，释放已创建的监听和缓存资源
+            try {cache.close();
+            } catch (Exception closeException) {
+                e.addSuppressed(closeException);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 获取指定服务对应的缓存，不存在时创建
+     */
+    private ServiceCache<String> getOrCreateServiceCache(String serviceName) throws Exception {
+        // 1. 检查注册中心是否关闭
+        if (closed) {throw new IllegalStateException("注册中心已经关闭");}
+        // 2. 第一次查询缓存
+        ServiceCache<String> cache = serviceCaches.get(serviceName);
+        // 3. 缓存已经存在，直接返回
+        if (cache != null) {return cache;}
+        // 4. 缓存不存在，进入同步代码块
+        synchronized (this) {//没在方法上加锁是为了减少锁的范围，但是如果两个线程同时请求两个不同的服务  但是都没找到要新建  也会有锁冲突。
+            // 防止等待锁的过程中注册中心被关闭
+            if (closed) {throw new IllegalStateException("注册中心已经关闭");}
+            // 5. 第二次检查缓存
+            cache = serviceCaches.get(serviceName);
+            // 6. 确认不存在后再创建
+            if (cache == null) {
+                log.info("首次访问服务，准备创建本地缓存：{}", serviceName);
+                cache = createServiceCache(serviceName);
+                // 7. 初始化成功后再放入Map
+                serviceCaches.put(serviceName, cache);
+            }
+            return cache;
+        }
+    }
 }
 
 ///
