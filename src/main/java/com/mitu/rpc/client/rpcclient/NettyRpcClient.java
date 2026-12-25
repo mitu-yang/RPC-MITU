@@ -25,16 +25,17 @@ import com.mitu.rpc.common.serializer.SerializerType;
 import java.lang.reflect.Type;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.TimeoutException;
-
 import com.mitu.rpc.client.netty.ChannelProvider;
 import com.mitu.rpc.client.netty.PendingRequests;
-
 import java.net.InetSocketAddress;
 import java.util.concurrent.ExecutionException;
-
 import com.mitu.rpc.common.registry.ServiceDiscovery;
-
 import java.util.List;
+
+//负载均衡
+import com.mitu.rpc.common.loadbalance.LoadBalance;
+import com.mitu.rpc.common.loadbalance.impl.RoundRobinLoadBalance;
+import java.util.Objects;
 
 @Slf4j
 public class NettyRpcClient implements RpcClient {
@@ -64,6 +65,9 @@ public class NettyRpcClient implements RpcClient {
     // 服务发现组件
     private final ServiceDiscovery serviceDiscovery;
 
+    // 负载均衡策略
+    private final LoadBalance loadBalance;
+
     // 当前客户端使用的序列化器编号
     private final byte serializerType;
 
@@ -71,20 +75,25 @@ public class NettyRpcClient implements RpcClient {
     private final Serializer serializer;
 
     // 请求ID生成器
-    private static final AtomicLong REQUEST_ID =
-            new AtomicLong(0);
+    private static final AtomicLong REQUEST_ID = new AtomicLong(0);
 
 
     //构造方法的调用顺序：
-    //调用 NettyRpcClient(host, port)
-    //             ↓
-    //this(host, port, SerializerType.JDK)
-    //             ↓
-    //调用 NettyRpcClient(host, port, serializerType)
-    //             ↓
-    //初始化 host、port、serializerType
-    //             ↓
-    //继续调用下一个构造方法
+    //NettyRpcClient(host, port)
+    //          │
+    //          ▼
+    //NettyRpcClient(host, port, serializerType)
+    //          │
+    //          │ 将固定地址封装成ServiceDiscovery
+    //          ▼
+    //NettyRpcClient(serviceDiscovery, serializerType)
+    //          │
+    //          │ 默认使用轮询策略
+    //          ▼
+    //NettyRpcClient(serviceDiscovery, serializerType, loadBalance)
+    //          │
+    //          ▼
+    //初始化所有成员变量
 
     // 1. 直连模式，默认JDK序列化
     public NettyRpcClient(
@@ -93,29 +102,61 @@ public class NettyRpcClient implements RpcClient {
     ) {
         this(host, port, SerializerType.JDK);
     }
+
+
     // 2. 直连模式，指定序列化方式
     public NettyRpcClient(
             String host,
             int port,
             byte serializerType
     ) {
-        this(serviceName -> List.of(new InetSocketAddress(host, port)), serializerType);
+        this(serviceName -> List.of(new InetSocketAddress(host, port)), serializerType
+        );
     }
-    // 3. 注册中心模式，默认JDK序列化
+
+
+    // 3. 注册中心模式，默认JDK序列化、轮询负载均衡
     public NettyRpcClient(
             ServiceDiscovery serviceDiscovery
     ) {
         this(serviceDiscovery, SerializerType.JDK);
     }
-    // 4. 注册中心模式，指定序列化方式
+
+
+    // 4. 注册中心模式，指定序列化方式，默认轮询
     public NettyRpcClient(
             ServiceDiscovery serviceDiscovery,
             byte serializerType
     ) {
-        this.serviceDiscovery = serviceDiscovery;
+        this(
+                serviceDiscovery,
+                serializerType,
+                new RoundRobinLoadBalance()
+        );
+    }
+    // 5. 注册中心模式，指定负载均衡策略
+    public NettyRpcClient(
+            ServiceDiscovery serviceDiscovery,
+            LoadBalance loadBalance
+    ) {
+        this(
+                serviceDiscovery,
+                SerializerType.JDK,
+                loadBalance
+        );
+    }
+    // 6. 注册中心模式，同时指定序列化方式和负载均衡策略
+    public NettyRpcClient(
+            ServiceDiscovery serviceDiscovery,
+            byte serializerType,
+            LoadBalance loadBalance
+    ) {
+        this.serviceDiscovery = Objects.requireNonNull(serviceDiscovery, "服务发现组件不能为空");
         this.serializerType = serializerType;
         this.serializer = SerializerFactory.getSerializer(serializerType);
+        this.loadBalance = Objects.requireNonNull(loadBalance, "负载均衡策略不能为空");
     }
+
 
     @Override
     public RpcResponse sendRequest(RpcRequest request) {
@@ -144,11 +185,13 @@ public class NettyRpcClient implements RpcClient {
                 throw new IllegalStateException("没有可用的服务实例：" + serviceName);
             }
 
-            // 4. v3.0暂时选择第一个地址
-            InetSocketAddress address = addresses.get(0);
+            // 通过负载均衡策略选择一个服务地址
+            InetSocketAddress address = loadBalance.select(addresses, request);
             log.info(
-                    "发现服务，服务名称={}，选中地址={}",
+                    "负载均衡选择完成，服务名称={}，策略={}，请求ID={}，选中地址={}",
                     serviceName,
+                    loadBalance.getClass().getSimpleName(),
+                    requestId,
                     address
             );
             // 5. 获取或复用已有长连接

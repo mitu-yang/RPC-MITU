@@ -5,6 +5,9 @@ import com.mitu.rpc.common.service.UserService;
 import com.mitu.rpc.common.service.impl.UserServiceImpl;
 import lombok.extern.slf4j.Slf4j;
 
+import com.mitu.rpc.common.service.HelloService;
+import com.mitu.rpc.common.service.impl.HelloServiceImpl;
+
 /**
  * 服务端启动入口（先启动本类，再启动 TestClient）
  * v2.1：底层已切换为 Netty，v1 实现保留可随时对照
@@ -14,24 +17,27 @@ public class TestServer {
 
     public static void main(String[] args) {
 
+        // 1. 从启动参数中读取端口，默认9999
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 9999;
         try (ZkRegistry registry = new ZkRegistry("127.0.0.1:2181")) {
+            // 2. 创建本地服务注册表
+            ServiceProvider serviceProvider = new ServiceProvider();
 
-            // 1. 创建本地服务注册表
-            ServiceProvider serviceProvider =
-                    new ServiceProvider();
-            // 2. 注册本地服务对象
-            serviceProvider.register(
-                    UserService.class,
-                    new UserServiceImpl()
-            );
-            // 3. 创建支持ZooKeeper注册的RPC服务端
+            // 3. 保留原来的UserService
+            serviceProvider.register(UserService.class, new UserServiceImpl());
+
+            // 4. 注册HelloService
+            serviceProvider.register(HelloService.class, new HelloServiceImpl(port));
+
+            // 5. 创建RPC服务端
             RpcServer server = new NettyRpcServer(
-                            serviceProvider,
-                            registry,
-                            "127.0.0.1"
-                    );
-            // 4. 启动服务端
-            server.start(9999);
+                    serviceProvider,
+                    registry,
+                    "127.0.0.1"
+            );
+            log.info("准备启动RPC服务端，端口={}", port);
+            // 6. 启动服务端
+            server.start(port);
         } catch (Exception e) {
             log.error("RPC服务端启动失败", e);
         }
