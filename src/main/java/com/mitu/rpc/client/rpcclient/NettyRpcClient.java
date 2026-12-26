@@ -37,6 +37,17 @@ import com.mitu.rpc.common.loadbalance.LoadBalance;
 import com.mitu.rpc.common.loadbalance.impl.RoundRobinLoadBalance;
 import java.util.Objects;
 
+import io.netty.channel.ChannelOption;
+
+import com.mitu.rpc.client.exception.RpcTransportException;
+
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedChannelException;
+
+import java.util.HashSet;
+import java.util.Set;
+
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
@@ -53,10 +64,18 @@ public class NettyRpcClient implements RpcClient {
     //新增加一个 ChannelProvider
     private static final ChannelProvider CHANNEL_PROVIDER;
 
+    // 最大重试次数，不包括第一次正常调用
+    private static final int MAX_RETRIES = 2;
+
+    // 每次尝试等待RPC响应的超时时间
+    private static final int RESPONSE_TIMEOUT_SECONDS = 3;
+
     static {
         // 指定线程组、Channel 类型（NIO 客户端用 NioSocketChannel）、每条连接的 Pipeline 初始化器
         BOOTSTRAP.group(GROUP)//使用哪个线程组？
                 .channel(NioSocketChannel.class)//基于 Java NIO 的 TCP 客户端通道
+                // 底层TCP建连超时时间
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000)
                 .handler(new NettyClientInitializer());//数据应该如何处理？
         // 所有NettyRpcClient实例共享连接管理器
         CHANNEL_PROVIDER = new ChannelProvider(BOOTSTRAP);
@@ -157,94 +176,188 @@ public class NettyRpcClient implements RpcClient {
         this.loadBalance = Objects.requireNonNull(loadBalance, "负载均衡策略不能为空");
     }
 
+    /**
+     * 向指定服务实例执行一次RPC调用
+     */
+    private RpcResponse doSendRequest(
+            RpcRequest request,
+            InetSocketAddress address,
+            int attempt
+    ) throws Exception {
+
+        // 1. 每次网络尝试生成独立的请求ID
+        long requestId = REQUEST_ID.incrementAndGet();
+
+        // 2. 创建协议消息
+        RpcMessage requestMessage = RpcMessage.builder()
+                .messageType(MessageType.REQUEST)
+                .serializerType(serializerType)
+                .requestId(requestId)
+                .data(request)
+                .build();
+
+        log.info(
+                "开始RPC调用，方法={}，第{}次尝试，请求ID={}，地址={}",
+                request.getMethodName(),
+                attempt,
+                requestId,
+                address
+        );
+
+        // 3. 获取或复用对应地址的Channel
+        Channel channel = CHANNEL_PROVIDER.getChannel(address);
+
+        // 4. 获取当前Channel对应的请求等待表
+        PendingRequests pendingRequests = channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
+
+        // 5. 注册当前请求
+        CompletableFuture<RpcMessage> future = pendingRequests.register(requestId);
+
+        try {
+            // 6. 再次检查连接状态
+            if (!channel.isActive()) {
+                throw new RpcTransportException("发送请求前连接已关闭：" + address);
+            }
+
+            // 7. 发送请求
+            channel.writeAndFlush(requestMessage)
+                    .addListener(writeFuture -> {
+                        if (!writeFuture.isSuccess()) {
+                            future.completeExceptionally(writeFuture.cause());
+                        }
+                    });
+
+            // 8. 等待RPC响应
+            RpcMessage responseMessage = future.get(RESPONSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            // 9. 校验响应消息类型
+            if (responseMessage.getMessageType() != MessageType.RESPONSE) {
+                throw new IllegalStateException(
+                        "收到的消息不是RPC响应"
+                );
+            }
+            // 10. 校验请求ID
+            if (responseMessage.getRequestId() != requestId) {
+                throw new IllegalStateException("请求ID和响应ID不匹配");
+            }
+
+            // 11. 校验序列化方式
+            if (responseMessage.getSerializerType() != serializerType) {
+                throw new IllegalStateException("请求与响应序列化方式不一致");
+            }
+            // 12. 返回服务端响应
+            return (RpcResponse) responseMessage.getData();
+
+        } catch (TimeoutException e) {
+            // 等待响应超时，交给外层判断是否重试
+            throw new RpcTransportException(
+                    "等待RPC响应超时：" + address,
+                    e
+            );
+        }//NettyClientHandler中的channel中断，pendingRequests.failAll(new RpcTransportException("连接已关闭，未收到RPC响应"));
+        //-->future.completeExceptionally(cause);-->future.get() 抛出ExecutionException-->e.getCause() 获取RpcTransportException
+        //throw transport;  重新抛出-->336行的catch (RpcTransportException e)捕获处理
+        catch (ExecutionException e) {
+            // 获取Future异常完成时的原始异常
+            //- 第一个 if：识别已经包装好的 RPC 网络异常，直接向上抛出。
+            //- 第二个 if：识别底层 Java 网络异常，将它包装成 RPC 自己定义的异常。
+            Throwable cause = e.getCause();
+            if (cause instanceof RpcTransportException transport) {
+                throw transport;
+            }
+            // 仅将明确的网络故障转换成可重试异常
+            if (cause instanceof SocketException
+                    || cause instanceof SocketTimeoutException
+                    || cause instanceof ClosedChannelException) {
+                throw new RpcTransportException(
+                        "RPC网络通信异常：" + address,
+                        cause
+                );
+            }
+
+            // 编解码等其他异常不自动重试
+            throw new IllegalStateException(
+                    "RPC请求执行异常：" + cause,
+                    cause
+            );
+
+        } finally {
+            // 不论成功还是失败，都要清理本次请求
+            pendingRequests.remove(requestId, future);
+        }
+    }
 
     @Override
     public RpcResponse sendRequest(RpcRequest request) {
+        return sendRequest(request, false);
+    }
+
+    @Override
+    public RpcResponse sendRequest(RpcRequest request, boolean idempotent) {
+
+        // 1. 计算最大尝试次数
+        int maxAttempts = idempotent ? MAX_RETRIES + 1 : 1;
+        // 2. 记录本次调用中已经尝试过的服务地址
+        Set<InetSocketAddress> attemptedAddresses = new HashSet<>();
+        // 3. 记录上一次尝试的异常
+        RpcTransportException lastException = null;
+        // 4. 获取服务名称
+        String serviceName = request.getInterfaceName();
+
         try {
-            // 生成本次调用的请求ID
-            long requestId = REQUEST_ID.incrementAndGet();
-            RpcMessage requestMessage = RpcMessage.builder()
-                    // 指定当前消息为RPC请求
-                    .messageType(MessageType.REQUEST)
-                    // 指定序列化方式
-                    .serializerType(serializerType)
-                    // 当前请求的编号
-                    .requestId(requestId)
-                    // 实际业务请求
-                    .data(request)
-                    .build();
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
 
-            // 1. 从RpcRequest中获取接口全限定名
-            String serviceName = request.getInterfaceName();
+                // 5. 获取最新服务实例
+                List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName);
+                if (addresses == null || addresses.isEmpty()) {
+                    throw new IllegalStateException("没有可用的服务实例：" + serviceName);
+                }
 
-            // 2. 从注册中心查询服务地址
-            List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName);
+                // 6. 排除已经尝试失败的实例
+                List<InetSocketAddress> candidates = addresses.stream()
+                        .filter(address -> !attemptedAddresses.contains(address))
+                        .toList();
 
-            // 3. 检查是否存在可用地址
-            if (addresses == null || addresses.isEmpty()) {
-                throw new IllegalStateException("没有可用的服务实例：" + serviceName);
+                if (candidates.isEmpty()){
+                    log.warn("没有其他可用服务实例，已尝试地址={}", attemptedAddresses);
+                    break;
+                }
+
+                // 8. 负载均衡选择实例
+                InetSocketAddress address = loadBalance.select(candidates, request);
+                // 7. 记录已尝试的地址
+                attemptedAddresses.add(address);
+
+                // 9. 尝试发送请求
+                try {
+                    // 10. 发送请求并获取响应
+                    RpcResponse response = doSendRequest(request, address, attempt);
+                    return response;
+                } catch (RpcTransportException e) {//内层 catch 专门处理允许参与故障转移的通信异常。
+                    lastException = e;
+                    log.warn("RPC通信失败，方法={}，第{}次尝试，地址={}，原因={}", request.getMethodName(), attempt, address, e.getMessage());
+
+                    // 非幂等方法禁止自动重试
+                    if (!idempotent || attempt >= maxAttempts) break;
+                    log.info("准备故障转移，已尝试地址={}", attemptedAddresses);
+                }
             }
 
-            // 通过负载均衡策略选择一个服务地址
-            InetSocketAddress address = loadBalance.select(addresses, request);
-            log.info(
-                    "负载均衡选择完成，服务名称={}，策略={}，请求ID={}，选中地址={}",
-                    serviceName,
-                    loadBalance.getClass().getSimpleName(),
-                    requestId,
-                    address
-            );
-            // 5. 获取或复用已有长连接
-            Channel channel = CHANNEL_PROVIDER.getChannel(address);
-            // 准备接收响应的容器，CompletableFuture就是 Java 用来做异步编程的核心类
-            //channel的属性表.put("rpcResponseFuture", future);
-            PendingRequests pendingRequests = channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
-            CompletableFuture<RpcMessage> future = pendingRequests.register(requestId);
-            try{
-                // 检查连接状态
-                if (!channel.isActive()) {
-                    throw new IllegalStateException(
-                            "注册请求时连接已经关闭"
-                    );
-                }
+            // 11. 没成功也没有最后的失败原因  说明没有实例可以使用
+            String reason = lastException == null
+                    ? "没有可用的服务实例"
+                    : lastException.getMessage();
 
-                // 发送请求
-                channel.writeAndFlush(requestMessage)
-                        .addListener(writeFuture -> {
-                            if (!writeFuture.isSuccess()) {
-                                future.completeExceptionally(writeFuture.cause());
-                            }
-                        });
-                // 同步等待结果，超时抛出异常，执行finally删除
-                RpcMessage responseMessage = future.get(3, TimeUnit.SECONDS);
-                //校验数据类型
-                if (responseMessage.getMessageType() != MessageType.RESPONSE) {
-                    throw new IllegalStateException("收到的消息不是RPC响应");
-                }
-                //校验请求编号
-                if (responseMessage.getRequestId() != requestId) {
-                    throw new IllegalStateException(
-                            "请求ID和响应ID不匹配"
-                    );
-                }
-                //检验序列化器编号
-                if (responseMessage.getSerializerType() != serializerType) {
-                    throw new IllegalStateException(
-                            "请求与响应序列化方式不一致"
-                    );
-                }
-                return (RpcResponse) responseMessage.getData();
-            }
-            //发完接收完，就将这个请求删除
-            finally {
-                pendingRequests.remove(requestId, future);
-            }
-        } catch (TimeoutException e) {
-            return RpcResponse.fail("RPC调用超时，等待响应超过3秒");
+            return RpcResponse.fail("RPC调用失败，已尝试"
+                    + attemptedAddresses.size() + "个实例，原因：" + reason);
+
         } catch (InterruptedException e) {
+            // 调用线程被中断，立即停止重试
             Thread.currentThread().interrupt();
             return RpcResponse.fail("RPC调用被中断");
+
         } catch (Exception e) {
+            // 服务发现、协议校验、序列化等其他异常
             log.error("RPC调用异常", e);
             return RpcResponse.fail("RPC调用失败：" + e.getMessage());
         }

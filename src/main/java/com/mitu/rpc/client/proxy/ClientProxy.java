@@ -9,6 +9,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
+import com.mitu.rpc.common.annotation.RpcIdempotent;
 /**
  * 客户端动态代理：让调用远程接口像调用本地方法一样
  *
@@ -52,9 +53,11 @@ public class ClientProxy implements InvocationHandler {
                 .params(args)
                 .paramTypes(method.getParameterTypes())
                 .build();
-        //发送远程
-        RpcResponse response = rpcClient.sendRequest(request);
+        // 判断当前接口方法是否标记了幂等注解
+        boolean idempotent = method.isAnnotationPresent(RpcIdempotent.class);
 
+        // 发送RPC请求，同时传入是否允许重试
+        RpcResponse response = rpcClient.sendRequest(request, idempotent);
         //处理异常
         // 没有收到响应
         if (response == null) {

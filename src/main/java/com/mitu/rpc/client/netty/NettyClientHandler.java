@@ -1,5 +1,6 @@
 package com.mitu.rpc.client.netty;
 
+import com.mitu.rpc.client.exception.RpcTransportException;
 import com.mitu.rpc.common.protocol.MessageType;
 import com.mitu.rpc.common.protocol.RpcMessage;
 import io.netty.channel.ChannelHandlerContext;
@@ -46,7 +47,18 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
         }
 
         // 2. 校验普通RPC响应类型
+        //- 服务端协议实现错误。
+        //- 编解码器解析错误。
+        //- 客户端和服务端协议版本不一致。
+        //- 网络连接上的消息处理出现异常。
+        //说明当前tcp连接已经不太适合继续使用了
         if (response.getMessageType() != MessageType.RESPONSE) {
+            IllegalStateException error = new IllegalStateException(
+                    "客户端收到错误消息类型：" + response.getMessageType()
+            );
+            PendingRequests pendingRequests = ctx.channel().attr(PENDING_REQUESTS).get();
+
+            if (pendingRequests != null) {pendingRequests.failAll(error);}
             log.warn("客户端收到错误消息类型：{}", response.getMessageType());
             ctx.close();
             return;
@@ -80,7 +92,7 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
                         .attr(PENDING_REQUESTS)
                         .get();
         if (pendingRequests != null) {
-            pendingRequests.failAll(new IllegalStateException("连接已关闭，未收到RPC响应"));
+            pendingRequests.failAll(new RpcTransportException("连接已关闭，未收到RPC响应"));
         }
         super.channelInactive(ctx);
     }

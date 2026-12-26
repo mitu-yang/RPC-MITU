@@ -8,6 +8,17 @@ import lombok.extern.slf4j.Slf4j;
 import java.net.InetSocketAddress;
 import java.util.concurrent.ConcurrentHashMap;
 
+//故障转移
+import com.mitu.rpc.client.exception.RpcTransportException;
+
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedChannelException;
+import java.util.concurrent.TimeUnit;
+
+import io.netty.channel.ConnectTimeoutException;
+
+
 @Slf4j
 public final class ChannelProvider {
     private final Bootstrap bootstrap;
@@ -99,22 +110,35 @@ public final class ChannelProvider {
 
 
     //向外提供获取Channel的方法
-    public Channel getChannel(
-            InetSocketAddress address)
-            throws InterruptedException {
+    public Channel getChannel(InetSocketAddress address) throws InterruptedException {
 
         // 获取已有连接，或发起新的连接
         ChannelFuture future = getOrConnect(address);
 
-        // 在锁外等待连接建立完成
-        future.sync();
-
+        // 2. 在锁外等待连接结果，最多等待1秒
+        boolean finished = future.await(1, TimeUnit.SECONDS);
+        // 3. 本次调用等待建连超时
+        if (!finished) {
+            throw new RpcTransportException("等待TCP连接建立超时：" + address);
+        }
+        // 4. 连接操作已完成，但连接失败
+        if (!future.isSuccess()) {
+            channels.remove(address, future);
+            Throwable cause = future.cause();
+            if (cause instanceof SocketException//判断 cause 指向的异常对象，是不是 SocketException 类型（或者它的子类）。
+                    || cause instanceof SocketTimeoutException
+                    || cause instanceof ConnectTimeoutException
+                    || cause instanceof ClosedChannelException) {
+                throw new RpcTransportException("TCP连接建立失败：" + address, cause);
+            }
+            // 其他未知建连错误先不自动重试
+            throw new IllegalStateException("连接初始化异常：" + address, cause);
+        }
         Channel channel = future.channel();
-
         // 防止连接刚建立就关闭
         if (!channel.isActive()) {
             channels.remove(address, future);
-            throw new IllegalStateException(
+            throw new RpcTransportException(
                     "连接不可用：" + address
             );
         }

@@ -1,5 +1,6 @@
 package com.mitu.rpc.common.service;
 
+import com.mitu.rpc.common.annotation.RpcIdempotent;
 import com.mitu.rpc.common.pojo.User;
 
 /**
@@ -7,6 +8,8 @@ import com.mitu.rpc.common.pojo.User;
  */
 public interface UserService {
 
+    // 查询操作允许重复执行
+    @RpcIdempotent
     User getUserByUserId(Integer id);
 
     Integer insertUserId(User user);
