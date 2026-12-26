@@ -23,6 +23,8 @@ import java.lang.reflect.Type;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 
+import com.mitu.rpc.server.ratelimit.RateLimiter;
+
 //- channelRead0()：Netty 自动调用，负责接收请求
 //- getResponse()：我们自己调用，负责执行业务
 //- exceptionCaught()：Netty 自动调用，负责处理 Pipeline 异常。
@@ -37,12 +39,17 @@ public class NettyServerHandler
     // 用于提交业务任务的线程池
     private final Executor businessPool;
 
+    // 服务端共享限流器
+    private final RateLimiter rateLimiter;
+
     public NettyServerHandler(
             ServiceProvider serviceProvider,
-            Executor businessPool) {
-
+            Executor businessPool,
+            RateLimiter rateLimiter
+    ) {
         this.serviceProvider = serviceProvider;
         this.businessPool = businessPool;
+        this.rateLimiter = rateLimiter;
     }
     @Override
     protected void channelRead0(
@@ -73,9 +80,29 @@ public class NettyServerHandler
             ctx.close();
             return;
         }
+
         // 3. 从协议消息中取出RpcRequest
-        RpcRequest request =
-                (RpcRequest) message.getData();
+        RpcRequest request = (RpcRequest) message.getData();
+
+        // 尝试从令牌桶获取一个令牌
+        if (!rateLimiter.tryAcquire()) {
+
+            log.debug(
+                    "请求触发限流，服务={}，方法={}，请求ID={}",
+                    request.getInterfaceName(),
+                    request.getMethodName(),
+                    message.getRequestId()
+            );
+            // 创建限流响应
+            RpcResponse response = RpcResponse.rateLimited();
+            // 将限流响应包装成协议消息
+            RpcMessage responseMessage = buildResponse(message, response);
+            // 使用当前连接直接返回限流结果
+            ctx.writeAndFlush(responseMessage);
+            // 不再提交业务线程池
+            return;
+        }
+
         // 4. 取得客户端使用的序列化器
         Serializer serializer =
                 SerializerFactory.getSerializer(

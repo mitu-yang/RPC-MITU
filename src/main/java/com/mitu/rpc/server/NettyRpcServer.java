@@ -18,6 +18,10 @@ import java.util.concurrent.TimeUnit;
 import com.mitu.rpc.common.registry.ServiceRegistry;
 
 import java.net.InetSocketAddress;
+
+import com.mitu.rpc.server.ratelimit.RateLimiter;
+
+import java.util.Objects;
 @Slf4j
 public class NettyRpcServer implements RpcServer {
 
@@ -29,6 +33,9 @@ public class NettyRpcServer implements RpcServer {
 
     // 对外提供服务的IP地址
     private final String host;
+
+    // 当前服务端实例共享的限流器
+    private final RateLimiter rateLimiter;
 
     // Boss 线程组：负责监听端口、接收客户端连接
     private EventLoopGroup bossGroup;
@@ -42,19 +49,51 @@ public class NettyRpcServer implements RpcServer {
     // 独立的业务线程池，所有客户端连接共享
     private ThreadPoolExecutor businessPool;
 
-    // 保留原来的直连模式
-    public NettyRpcServer(ServiceProvider serviceProvider) {
-        this(serviceProvider, null, "127.0.0.1");
+    // 1. 原有直连模式，默认不限流
+    public NettyRpcServer(
+            ServiceProvider serviceProvider
+    ) {
+
+        this(
+                serviceProvider,
+                null,
+                "127.0.0.1"
+        );
     }
-    // 使用注册中心模式
+
+
+    // 2. 原有注册中心模式，默认不限流
     public NettyRpcServer(
             ServiceProvider serviceProvider,
             ServiceRegistry serviceRegistry,
             String host
     ) {
+
+        this(
+                serviceProvider,
+                serviceRegistry,
+                host,
+                //只要接口只有一个抽象方法，就可以使用 Lambda 表达式实现它。@FunctionalInterface注解
+                () -> true //() -> true 是 Java 的 Lambda 表达式，表示创建一个不需要参数、始终返回 true 的函数。
+        );
+    }
+
+
+    // 3. 支持自定义限流策略
+    public NettyRpcServer(
+            ServiceProvider serviceProvider,
+            ServiceRegistry serviceRegistry,
+            String host,
+            RateLimiter rateLimiter
+    ) {
+
         this.serviceProvider = serviceProvider;
         this.serviceRegistry = serviceRegistry;
         this.host = host;
+        this.rateLimiter = Objects.requireNonNull(
+                rateLimiter,
+                "限流器不能为空"
+        );
     }
 
     @Override
@@ -84,13 +123,11 @@ public class NettyRpcServer implements RpcServer {
             bootstrap
                     // 指定负责接收连接和处理网络读写的线程组
                     .group(bossGroup, workerGroup)
-
                     // 指定服务端使用 NIO TCP 监听通道
                     .channel(NioServerSocketChannel.class)
-
                     // 为每个新建立的客户端连接初始化 Pipeline
                     .childHandler(
-                            new NettyServerInitializer(serviceProvider, businessPool));
+                            new NettyServerInitializer(serviceProvider, businessPool,rateLimiter));
 
             // 3. 绑定端口，并同步等待绑定完成
             ChannelFuture future = bootstrap.bind(port);

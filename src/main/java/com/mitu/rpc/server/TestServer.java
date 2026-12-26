@@ -8,6 +8,9 @@ import lombok.extern.slf4j.Slf4j;
 import com.mitu.rpc.common.service.HelloService;
 import com.mitu.rpc.common.service.impl.HelloServiceImpl;
 
+import com.mitu.rpc.server.ratelimit.RateLimiter;
+
+import com.mitu.rpc.server.ratelimit.impl.TokenBucketRateLimiter;
 /**
  * 服务端启动入口（先启动本类，再启动 TestClient）
  * v2.1：底层已切换为 Netty，v1 实现保留可随时对照
@@ -29,11 +32,16 @@ public class TestServer {
             // 4. 注册HelloService
             serviceProvider.register(HelloService.class, new HelloServiceImpl(port));
 
-            // 5. 创建RPC服务端
+            // 创建令牌桶限流器
+            // 最大容量10，每秒补充5个令牌
+            RateLimiter rateLimiter = new TokenBucketRateLimiter(10, 5);
+
+            // 创建RPC服务端
             RpcServer server = new NettyRpcServer(
                     serviceProvider,
                     registry,
-                    "127.0.0.1"
+                    "127.0.0.1",
+                    rateLimiter
             );
             log.info("准备启动RPC服务端，端口={}", port);
             // 6. 启动服务端

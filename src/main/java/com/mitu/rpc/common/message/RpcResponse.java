@@ -19,6 +19,8 @@ public class RpcResponse implements Serializable {
     private static final long serialVersionUID = 1L;
     public static final int CODE_SUCCESS = 200;
     public static final int CODE_FAIL = 500;
+    // 当前请求被服务端限流
+    public static final int CODE_RATE_LIMITED = 429;
 
     /** 状态码：200 成功，500 失败 */
     private Integer code;
@@ -26,6 +28,17 @@ public class RpcResponse implements Serializable {
     private String message;
     /** 返回数据 */
     private Object data;
+
+    /**
+     * 构建服务端限流响应
+     */
+    public static RpcResponse rateLimited() {
+
+        return RpcResponse.builder()
+                .code(CODE_RATE_LIMITED)
+                .message("请求过于频繁，请稍后再试")
+                .build();
+    }
 
     public static RpcResponse success(Object data) {
         return RpcResponse.builder()

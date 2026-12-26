@@ -14,21 +14,23 @@ import com.mitu.rpc.common.protocol.HeartbeatConfig;
 import io.netty.handler.timeout.IdleStateHandler;
 
 import java.util.concurrent.TimeUnit;
-
+import com.mitu.rpc.server.ratelimit.RateLimiter;
 public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
 
     // 本地服务注册表
     private final ServiceProvider serviceProvider;
     // 共享业务线程池
     private final Executor businessPool;
+    // 所有连接共享的限流器
+    private final RateLimiter rateLimiter;
 
     // 通过构造方法接收服务注册表和业务线程池
     public NettyServerInitializer(
             ServiceProvider serviceProvider,
-            Executor businessPool) {
-
+            Executor businessPool,
+            RateLimiter rateLimiter) {
         this.serviceProvider = serviceProvider;
-
+        this.rateLimiter = rateLimiter;
         // 多态赋值
         this.businessPool = businessPool;
     }
@@ -58,7 +60,8 @@ public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
         pipeline.addLast(
                 new NettyServerHandler(
                         serviceProvider,
-                        businessPool
+                        businessPool,
+                        rateLimiter
                 )
         );
     }
