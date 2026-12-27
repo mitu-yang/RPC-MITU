@@ -1,5 +1,7 @@
 package com.mitu.rpc.client.netty;
 
+import com.mitu.rpc.common.timeout.RpcDeadline;
+import com.mitu.rpc.common.timeout.RpcDeadlineExceededException;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -110,15 +112,26 @@ public final class ChannelProvider {
 
 
     //向外提供获取Channel的方法
-    public Channel getChannel(InetSocketAddress address) throws InterruptedException {
-
-        // 获取已有连接，或发起新的连接
+    public Channel getChannel(InetSocketAddress address, RpcDeadline deadline) throws InterruptedException {
+        // 1. 获取连接前检查剩余时间
+        deadline.check();
+        // 2. 获取缓存的连接，或者异步创建新连接
         ChannelFuture future = getOrConnect(address);
-
-        // 2. 在锁外等待连接结果，最多等待1秒
-        boolean finished = future.await(1, TimeUnit.SECONDS);
-        // 3. 本次调用等待建连超时
+        // 3. 单次建连最多等待1秒
+        long connectTimeoutNanos = TimeUnit.SECONDS.toNanos(1);
+        // 4. 获取整个RPC调用剩余的时间
+        long remainingNanos = deadline.requireRemainingNanos();
+        // 5. 从两者中选择较小的时间
+        long waitNanos = Math.min(connectTimeoutNanos, remainingNanos);
+        // 6. 等待连接建立完成
+        boolean finished = future.await(waitNanos, TimeUnit.NANOSECONDS);
+        // 7. 连接等待超时
         if (!finished) {
+            // 总时间预算不足
+            if (remainingNanos <= connectTimeoutNanos) {
+                throw new RpcDeadlineExceededException("等待TCP连接时RPC总时间耗尽：" + address);
+            }
+            // 单次建连超时
             throw new RpcTransportException("等待TCP连接建立超时：" + address);
         }
         // 4. 连接操作已完成，但连接失败
@@ -142,6 +155,7 @@ public final class ChannelProvider {
                     "连接不可用：" + address
             );
         }
+        deadline.check();
         return channel;
     }
     public synchronized void closeAll() {

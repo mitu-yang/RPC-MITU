@@ -2,8 +2,11 @@ package com.mitu.rpc.client.rpcclient;
 
 import com.mitu.rpc.client.netty.NettyClientHandler;
 import com.mitu.rpc.client.netty.NettyClientInitializer;
+import com.mitu.rpc.client.retry.ExponentialBackoff;
 import com.mitu.rpc.common.message.RpcRequest;
 import com.mitu.rpc.common.message.RpcResponse;
+import com.mitu.rpc.common.timeout.RpcDeadline;
+import com.mitu.rpc.common.timeout.RpcDeadlineExceededException;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -48,6 +51,12 @@ import java.nio.channels.ClosedChannelException;
 import java.util.HashSet;
 import java.util.Set;
 
+
+import com.mitu.rpc.client.breaker.CircuitBreaker;
+
+import java.util.ArrayList;
+
+import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
@@ -69,6 +78,11 @@ public class NettyRpcClient implements RpcClient {
 
     // 每次尝试等待RPC响应的超时时间
     private static final int RESPONSE_TIMEOUT_SECONDS = 3;
+
+    // 一次完整RPC调用的总超时时间，5秒
+    private static final long TOTAL_TIMEOUT_MILLIS = 5000L;
+    // 指数退避策略
+    private static final ExponentialBackoff BACKOFF = new ExponentialBackoff(100L, 1000L);
 
     static {
         // 指定线程组、Channel 类型（NIO 客户端用 NioSocketChannel）、每条连接的 Pipeline 初始化器
@@ -182,7 +196,8 @@ public class NettyRpcClient implements RpcClient {
     private RpcResponse doSendRequest(
             RpcRequest request,
             InetSocketAddress address,
-            int attempt
+            int attempt,
+            RpcDeadline deadline
     ) throws Exception {
 
         // 1. 每次网络尝试生成独立的请求ID
@@ -205,7 +220,7 @@ public class NettyRpcClient implements RpcClient {
         );
 
         // 3. 获取或复用对应地址的Channel
-        Channel channel = CHANNEL_PROVIDER.getChannel(address);
+        Channel channel = CHANNEL_PROVIDER.getChannel(address, deadline);
 
         // 4. 获取当前Channel对应的请求等待表
         PendingRequests pendingRequests = channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
@@ -218,7 +233,8 @@ public class NettyRpcClient implements RpcClient {
             if (!channel.isActive()) {
                 throw new RpcTransportException("发送请求前连接已关闭：" + address);
             }
-
+            // 真正发送请求之前，再次检查时间
+            deadline.check();
             // 7. 发送请求
             channel.writeAndFlush(requestMessage)
                     .addListener(writeFuture -> {
@@ -228,7 +244,7 @@ public class NettyRpcClient implements RpcClient {
                     });
 
             // 8. 等待RPC响应
-            RpcMessage responseMessage = future.get(RESPONSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            RpcMessage responseMessage = waitForResponse(future, address, deadline);
 
             // 9. 校验响应消息类型
             if (responseMessage.getMessageType() != MessageType.RESPONSE) {
@@ -248,13 +264,8 @@ public class NettyRpcClient implements RpcClient {
             // 12. 返回服务端响应
             return (RpcResponse) responseMessage.getData();
 
-        } catch (TimeoutException e) {
-            // 等待响应超时，交给外层判断是否重试
-            throw new RpcTransportException(
-                    "等待RPC响应超时：" + address,
-                    e
-            );
-        }//NettyClientHandler中的channel中断，pendingRequests.failAll(new RpcTransportException("连接已关闭，未收到RPC响应"));
+        }
+        //NettyClientHandler中的channel中断，pendingRequests.failAll(new RpcTransportException("连接已关闭，未收到RPC响应"));
         //-->future.completeExceptionally(cause);-->future.get() 抛出ExecutionException-->e.getCause() 获取RpcTransportException
         //throw transport;  重新抛出-->336行的catch (RpcTransportException e)捕获处理
         catch (ExecutionException e) {
@@ -294,7 +305,8 @@ public class NettyRpcClient implements RpcClient {
 
     @Override
     public RpcResponse sendRequest(RpcRequest request, boolean idempotent) {
-
+        // 本次RPC调用共享的总时间预算
+        RpcDeadline deadline = new RpcDeadline(TOTAL_TIMEOUT_MILLIS);
         // 1. 计算最大尝试次数
         int maxAttempts = idempotent ? MAX_RETRIES + 1 : 1;
         // 2. 记录本次调用中已经尝试过的服务地址
@@ -306,40 +318,93 @@ public class NettyRpcClient implements RpcClient {
 
         try {
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                // 每一轮尝试前，检查总时间
+                deadline.check();
+                // 第一次请求直接执行，从第二次尝试开始退避
+                if (attempt > 1) {
+                    waitBeforeRetry(attempt - 1, deadline);
+                }
 
                 // 5. 获取最新服务实例
                 List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName);
                 if (addresses == null || addresses.isEmpty()) {
                     throw new IllegalStateException("没有可用的服务实例：" + serviceName);
                 }
-
-                // 6. 排除已经尝试失败的实例
-                List<InetSocketAddress> candidates = addresses.stream()
-                        .filter(address -> !attemptedAddresses.contains(address))
-                        .toList();
+                //排除本次已经尝试过的和熔断状态的地址。
+                List<InetSocketAddress> candidates = new ArrayList<>();
+                for (InetSocketAddress address : addresses) {
+                    // 本次调用已经失败过的地址，不再选择
+                    if (attemptedAddresses.contains(address)) {
+                        continue;
+                    }
+                    // 获取当前服务实例对应的熔断器
+                    CircuitBreaker breaker = breakerFor(serviceName, address);
+                    // 允许访问的实例加入候选集合
+                    if (breaker.canSelect(idempotent)) {
+                        candidates.add(address);
+                    }
+                }
 
                 if (candidates.isEmpty()){
                     log.warn("没有其他可用服务实例，已尝试地址={}", attemptedAddresses);
                     break;
                 }
 
-                // 8. 负载均衡选择实例
-                InetSocketAddress address = loadBalance.select(candidates, request);
-                // 7. 记录已尝试的地址
+                //上面是更新候选地址
+                //下面是找到该地址，然后按照返回状态更新熔断器状态
+                CircuitBreaker.Permit permit = null;
+                CircuitBreaker breaker = null;
+                InetSocketAddress address = null;
+                while (!candidates.isEmpty()) {
+                    // 1. 通过负载均衡选择服务实例
+                    address = loadBalance.select(candidates, request);
+
+                    // 2. 获取对应熔断器
+                    breaker = breakerFor(serviceName, address);
+                    // 3. 尝试真正获取访问许可
+                    permit = breaker.tryAcquire(idempotent);
+                    // 4. 获取成功，可以发起RPC调用
+                    if (permit != null) {
+                        break;
+                    }
+                    // 5. 访问资格被其他线程抢先获得
+                    // 或者状态已经发生变化
+                    candidates.remove(address);
+                }
+                // 所有候选实例都未能获得访问许可
+                if (permit == null) {
+                    log.warn("没有获得可用服务实例的访问许可，服务名={}", serviceName);
+                    break;
+                }
+
+                // 记录本次真正尝试过的地址
                 attemptedAddresses.add(address);
+                // 默认状态为忽略
+                CircuitBreaker.Result result = CircuitBreaker.Result.IGNORED;
 
-                // 9. 尝试发送请求
                 try {
-                    // 10. 发送请求并获取响应
-                    RpcResponse response = doSendRequest(request, address, attempt);
+                    // 执行一次RPC请求
+                    RpcResponse response = doSendRequest(request, address, attempt,deadline);
+                    // 校验响应
+                    if (response == null || response.getCode() == null) {
+                        throw new IllegalStateException("无效RPC响应");
+                    }
+                    // 正常收到RPC响应，说明通信成功
+                    result = CircuitBreaker.Result.RESPONDED;
                     return response;
-                } catch (RpcTransportException e) {//内层 catch 专门处理允许参与故障转移的通信异常。
+                } catch (RpcTransportException e) {
+                    // 发生通信故障
+                    result = CircuitBreaker.Result.TRANSPORT_FAILURE;
                     lastException = e;
-                    log.warn("RPC通信失败，方法={}，第{}次尝试，地址={}，原因={}", request.getMethodName(), attempt, address, e.getMessage());
-
-                    // 非幂等方法禁止自动重试
-                    if (!idempotent || attempt >= maxAttempts) break;
-                    log.info("准备故障转移，已尝试地址={}", attemptedAddresses);
+                    log.warn(
+                            "RPC通信失败，地址={}，原因={}",
+                            address,
+                            e.getMessage()
+                    );
+                } finally {
+                    // 无论成功、失败还是发生其他异常
+                    // 都要通知熔断器本次尝试已经结束
+                    breaker.finish(permit, result);
                 }
             }
 
@@ -381,6 +446,112 @@ public class NettyRpcClient implements RpcClient {
         }
 
         return serializer.convert(value, targetType);
+    }
+
+    /**
+     * 熔断器唯一标识
+     */
+    //对于每个接口名+服务地址的组合，生成一个唯一的标识
+    private record BreakerKey(
+            String service,
+            InetSocketAddress address
+    ) {
+    }
+    // 服务名称 + 服务地址 → 对应的熔断器
+    private final ConcurrentHashMap<BreakerKey, CircuitBreaker> breakers = new ConcurrentHashMap<>();
+    /**
+     * 获取或创建指定服务实例对应的熔断器
+     */
+    private CircuitBreaker breakerFor(String service, InetSocketAddress address) {
+        return breakers.computeIfAbsent(new BreakerKey(service, address),
+                key -> new CircuitBreaker(3, 10_000)
+        );
+    }
+
+    /**
+     * 在下一次重试之前执行指数退避
+     */
+    private void waitBeforeRetry(int retryNumber, RpcDeadline deadline) throws InterruptedException {
+
+        // 1. 计算本次随机退避时间
+        long delayMillis = BACKOFF.nextDelayMillis(retryNumber);
+
+        // 2. 将毫秒转换为纳秒
+        long delayNanos = TimeUnit.MILLISECONDS.toNanos(delayMillis);
+
+        // 3. 获取当前剩余总时间
+        long remainingNanos = deadline.requireRemainingNanos();
+
+        // 4. 如果等待结束后已经没有时间发送请求，直接失败
+        if (delayNanos >= remainingNanos) {
+            throw new RpcDeadlineExceededException("RPC剩余时间不足，无法继续退避重试");
+        }
+
+        log.info("准备进行第{}次重试，退避时间={}ms，剩余总时间={}ms",
+                retryNumber,
+                delayMillis,
+                TimeUnit.NANOSECONDS.toMillis(remainingNanos)
+        );
+
+        // 5. 当前客户端业务线程等待
+        TimeUnit.NANOSECONDS.sleep(delayNanos);
+
+        // 6. 等待完成后再次检查总时间
+        deadline.check();
+    }
+
+    /**
+     * 在剩余总时间内等待RPC响应
+     */
+    private RpcMessage waitForResponse(
+            CompletableFuture<RpcMessage> future,
+            InetSocketAddress address,
+            RpcDeadline deadline
+    ) throws InterruptedException, ExecutionException {
+
+        // 1. 单次响应最多等待3秒
+        long responseTimeoutNanos =
+                TimeUnit.SECONDS.toNanos(RESPONSE_TIMEOUT_SECONDS);
+
+        // 2. 获取当前剩余总时间
+        long remainingNanos =
+                deadline.requireRemainingNanos();
+
+        // 3. 选择实际等待时间
+        long waitNanos = Math.min(
+                responseTimeoutNanos,
+                remainingNanos
+        );
+
+        try {
+
+            // 4. 阻塞当前客户端业务线程，等待响应
+            RpcMessage response = future.get(
+                    waitNanos,
+                    TimeUnit.NANOSECONDS
+            );
+
+            // 5. 返回结果前再次检查总时间
+            deadline.check();
+
+            return response;
+
+        } catch (TimeoutException e) {
+
+            // 6. 本次等待受到总时间预算限制
+            if (remainingNanos <= responseTimeoutNanos) {
+
+                throw new RpcDeadlineExceededException(
+                        "等待RPC响应时总超时时间耗尽：" + address
+                );
+            }
+
+            // 7. 单次响应等待超时
+            throw new RpcTransportException(
+                    "等待RPC响应超时：" + address,
+                    e
+            );
+        }
     }
 
 }
