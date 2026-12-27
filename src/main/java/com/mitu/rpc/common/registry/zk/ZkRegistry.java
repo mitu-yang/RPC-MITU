@@ -3,6 +3,8 @@ package com.mitu.rpc.common.registry.zk;
 import com.mitu.rpc.common.registry.ServiceDiscovery;
 import com.mitu.rpc.common.registry.ServiceRegistry;
 
+import com.mitu.rpc.common.timeout.RpcDeadline;
+import com.mitu.rpc.common.timeout.RpcDeadlineExceededException;
 import lombok.extern.slf4j.Slf4j;
 
 import org.apache.curator.framework.CuratorFramework;
@@ -52,8 +54,7 @@ public class ZkRegistry implements
     // 注册中心是否已经关闭
     private volatile boolean closed = false;
 
-    public ZkRegistry(String connectString)
-            throws Exception {
+    public ZkRegistry(String connectString) throws Exception {
         // 1. 创建 ZooKeeper 客户端
         client = CuratorFrameworkFactory.builder()
                 // ZooKeeper 地址
@@ -123,22 +124,22 @@ public class ZkRegistry implements
     }
     @Override
     public List<InetSocketAddress> discover(String serviceName) throws Exception {
-        // 1. 获取或者创建当前服务对应的缓存
-        ServiceCache<String> cache = getOrCreateServiceCache(serviceName);
+        return discover(serviceName, new RpcDeadline(5000L)
+        );
+    }
 
-        // 2. 从本地缓存中获取服务实例
+    @Override
+    public List<InetSocketAddress> discover(String serviceName, RpcDeadline deadline) throws Exception {
+
+        deadline.check();
+        ServiceCache<String> cache = getOrCreateServiceCache(serviceName, deadline);
+
         List<ServiceInstance<String>> instances = cache.getInstances();
-
-        // 3. 判断当前是否存在服务实例
         if (instances.isEmpty()) {
-            throw new IllegalStateException(
-                    "未找到可用服务：" + serviceName
-            );
+            throw new IllegalStateException("未找到可用服务：" + serviceName);
         }
-        // 4. 将服务实例转换为网络地址列表
         List<InetSocketAddress> addresses = toAddresses(instances);
-
-        // 5. 返回地址列表
+        deadline.check();
         return addresses;
     }
 
@@ -196,7 +197,10 @@ public class ZkRegistry implements
     /**
      * 为指定服务创建本地缓存并注册监听器
      */
-    private ServiceCache<String> createServiceCache(String serviceName) throws Exception {
+    private ServiceCache<String> createServiceCache(
+            String serviceName,
+            RpcDeadline deadline
+    ) throws Exception{
         // 1. 创建指定服务对应的缓存，这个 ServiceCache 将负责维护下面路径的实例变化。
         ServiceCache<String> cache = discovery.serviceCacheBuilder()
                         // 指定需要监听的服务名称
@@ -229,13 +233,32 @@ public class ZkRegistry implements
         });
 
         try {
-            // 3. 启动缓存，获取初始化完成通知
             CountDownLatch initialized = cache.startImmediate();
-            // 4. 最多等待5秒，等待首次缓存初始化
-            boolean ready = initialized.await(5, TimeUnit.SECONDS);
+
+            // 服务缓存自身最多等待5秒
+            long cacheTimeoutNanos = TimeUnit.SECONDS.toNanos(5);
+            // 当前RPC调用剩余时间
+            long remainingNanos = deadline.requireRemainingNanos();
+            // 实际等待时间
+            long waitNanos = Math.min(cacheTimeoutNanos, remainingNanos);
+
+            boolean ready = initialized.await(
+                    waitNanos,
+                    TimeUnit.NANOSECONDS
+            );
+
             if (!ready) {
-                throw new IllegalStateException("服务缓存初始化超时：" + serviceName);
+                if (remainingNanos <= cacheTimeoutNanos) {
+                    throw new RpcDeadlineExceededException(
+                            "服务发现期间RPC总时间耗尽：" + serviceName
+                    );
+                }
+                throw new IllegalStateException(
+                        "服务缓存初始化超时：" + serviceName
+                );
             }
+
+            deadline.check();
             log.info("服务缓存初始化完成，服务名称={}，地址列表={}",
                     serviceName, toAddresses(cache.getInstances())
             );
@@ -254,7 +277,10 @@ public class ZkRegistry implements
     /**
      * 获取指定服务对应的缓存，不存在时创建
      */
-    private ServiceCache<String> getOrCreateServiceCache(String serviceName) throws Exception {
+    private ServiceCache<String> getOrCreateServiceCache(
+            String serviceName,
+            RpcDeadline deadline
+    ) throws Exception{
         // 1. 检查注册中心是否关闭
         if (closed) {throw new IllegalStateException("注册中心已经关闭");}
         // 2. 第一次查询缓存
@@ -262,7 +288,9 @@ public class ZkRegistry implements
         // 3. 缓存已经存在，直接返回
         if (cache != null) {return cache;}
         // 4. 缓存不存在，进入同步代码块
+        deadline.check();
         synchronized (this) {//没在方法上加锁是为了减少锁的范围，但是如果两个线程同时请求两个不同的服务  但是都没找到要新建  也会有锁冲突。
+            deadline.check();
             // 防止等待锁的过程中注册中心被关闭
             if (closed) {throw new IllegalStateException("注册中心已经关闭");}
             // 5. 第二次检查缓存
@@ -270,7 +298,7 @@ public class ZkRegistry implements
             // 6. 确认不存在后再创建
             if (cache == null) {
                 log.info("首次访问服务，准备创建本地缓存：{}", serviceName);
-                cache = createServiceCache(serviceName);
+                cache = createServiceCache(serviceName, deadline);
                 // 7. 初始化成功后再放入Map
                 serviceCaches.put(serviceName, cache);
             }

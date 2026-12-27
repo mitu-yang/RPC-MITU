@@ -1,5 +1,7 @@
 package com.mitu.rpc.common.registry;
 
+import com.mitu.rpc.common.timeout.RpcDeadline;
+
 import java.net.InetSocketAddress;
 import java.util.List;
 
@@ -14,4 +16,11 @@ public interface ServiceDiscovery {
     List<InetSocketAddress> discover(
             String serviceName
     ) throws Exception;
+
+    default List<InetSocketAddress> discover(String serviceName, RpcDeadline deadline) throws Exception {
+        deadline.check();
+        List<InetSocketAddress> addresses = discover(serviceName);
+        deadline.check();
+        return addresses;
+    }
 }

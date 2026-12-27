@@ -280,9 +280,7 @@ public class NettyRpcClient implements RpcClient {
             if (cause instanceof SocketException
                     || cause instanceof SocketTimeoutException
                     || cause instanceof ClosedChannelException) {
-                throw new RpcTransportException(
-                        "RPC网络通信异常：" + address,
-                        cause
+                throw new RpcTransportException("RPC网络通信异常：" + address, cause
                 );
             }
 
@@ -326,7 +324,7 @@ public class NettyRpcClient implements RpcClient {
                 }
 
                 // 5. 获取最新服务实例
-                List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName);
+                List<InetSocketAddress> addresses = serviceDiscovery.discover(serviceName, deadline);
                 if (addresses == null || addresses.isEmpty()) {
                     throw new IllegalStateException("没有可用的服务实例：" + serviceName);
                 }
@@ -415,6 +413,21 @@ public class NettyRpcClient implements RpcClient {
 
             return RpcResponse.fail("RPC调用失败，已尝试"
                     + attemptedAddresses.size() + "个实例，原因：" + reason);
+
+        } catch (RpcDeadlineExceededException e) {
+            log.warn(
+                    "RPC调用总超时，服务={}，方法={}，已尝试实例={}，原因={}",
+                    serviceName,
+                    request.getMethodName(),
+                    attemptedAddresses.size(),
+                    e.getMessage()
+            );
+            return RpcResponse.fail(
+                    "RPC总超时或剩余时间不足，时间预算为"
+                            + TOTAL_TIMEOUT_MILLIS
+                            + "ms，原因："
+                            + e.getMessage()
+            );
 
         } catch (InterruptedException e) {
             // 调用线程被中断，立即停止重试
