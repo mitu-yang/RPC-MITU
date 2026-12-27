@@ -94,25 +94,19 @@ public class ZkRegistry implements
     }
 
 
-    //实现服务注册方法
     @Override
-    public void register(String serviceName, InetSocketAddress address) throws Exception {
+    public AutoCloseable register(String serviceName, InetSocketAddress address) throws Exception {
+
         // 1. 创建服务实例信息
-        //如果创建多个 ServiceInstance，并且它们的 name 相同，那么它们会注册在 ZooKeeper 中同一个服务名称节点下面，作为不同的子节点。
-        ServiceInstance<String> instance = ServiceInstance.<String>builder()
-                        // 服务接口全限定名
+        ServiceInstance<String> instance =
+                ServiceInstance.<String>builder()
                         .name(serviceName)
-                        // 服务端IP地址
                         .address(address.getHostString())
-                        // 服务端端口
                         .port(address.getPort())
-                        // 动态服务实例
-                        //类型	含义	Session 过期后
-                        //DYNAMIC	动态临时节点	自动删除     Curator 会通过 ZooKeeper 临时节点来维护这种服务实例。
-                        //STATIC	静态持久节点	不会自动删除
                         .serviceType(ServiceType.DYNAMIC)
                         .build();
-        // 2. 注册到ZooKeeper
+
+        // 2. 注册服务
         discovery.registerService(instance);
 
         log.info(
@@ -121,7 +115,21 @@ public class ZkRegistry implements
                 address,
                 instance.getId()
         );
+
+        // 3. 返回当前实例对应的注销操作
+        //registration.close();当调用close()方法时，会注销该服务实例
+        return () -> {
+            discovery.unregisterService(instance);
+            log.info(
+                    "服务注销成功，服务名称={}，服务地址={}，实例ID={}",
+                    serviceName,
+                    address,
+                    instance.getId()
+            );
+        };
     }
+
+
     @Override
     public List<InetSocketAddress> discover(String serviceName) throws Exception {
         return discover(serviceName, new RpcDeadline(5000L)

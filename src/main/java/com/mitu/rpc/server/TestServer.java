@@ -44,6 +44,18 @@ public class TestServer {
                     rateLimiter
             );
             log.info("准备启动RPC服务端，端口={}", port);
+            // 注册JVM关闭钩子
+            Runtime.getRuntime().addShutdownHook(
+                    new Thread(() -> {//当 JVM 进入关闭流程时，才会启动这个线程。停机线程
+                        log.info("收到JVM关闭信号，准备执行优雅停机");
+                        try {// 先关闭RPC服务端
+                            server.stop();
+                        } finally {
+                            // 最后关闭ZooKeeper注册中心资源
+                            registry.close();
+                        }
+                    }, "rpc-shutdown")
+            );
             // 6. 启动服务端
             server.start(port);
         } catch (Exception e) {

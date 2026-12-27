@@ -13,7 +13,8 @@ public interface ServiceRegistry {
      * @param serviceName 服务接口全限定名
      * @param address 服务端地址
      */
-    void register(
+    //注册服务，并返回本次注册对应的注销操作
+    AutoCloseable  register(
             String serviceName,
             InetSocketAddress address
     ) throws Exception;

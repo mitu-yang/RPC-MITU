@@ -22,12 +22,26 @@ public class RpcResponse implements Serializable {
     // 当前请求被服务端限流
     public static final int CODE_RATE_LIMITED = 429;
 
+    // 服务正在下线，暂时无法提供服务
+    public static final int CODE_DRAINING = 503;
+
     /** 状态码：200 成功，500 失败 */
     private Integer code;
     /** 描述信息 */
     private String message;
     /** 返回数据 */
     private Object data;
+
+    /**
+     * 服务正在下线
+     */
+    public static RpcResponse draining() {
+
+        return RpcResponse.builder()
+                .code(CODE_DRAINING)
+                .message("服务正在下线")
+                .build();
+    }
 
     /**
      * 构建服务端限流响应

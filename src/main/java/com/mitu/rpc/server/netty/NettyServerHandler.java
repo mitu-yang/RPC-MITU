@@ -3,6 +3,7 @@ package com.mitu.rpc.server.netty;
 import com.mitu.rpc.common.message.RpcRequest;
 import com.mitu.rpc.common.message.RpcResponse;
 import com.mitu.rpc.server.ServiceProvider;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import lombok.extern.slf4j.Slf4j;
@@ -10,6 +11,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.lang.reflect.Method;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 
 import com.mitu.rpc.common.protocol.MessageType;
@@ -30,25 +32,28 @@ import com.mitu.rpc.server.ratelimit.RateLimiter;
 //- exceptionCaught()：Netty 自动调用，负责处理 Pipeline 异常。
 
 @Slf4j
-public class NettyServerHandler
-        extends SimpleChannelInboundHandler<RpcMessage> {
+public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> {
 
     // 服务提供者：根据接口名称获取已经注册的服务对象
     private final ServiceProvider serviceProvider;
 
     // 用于提交业务任务的线程池
-    private final Executor businessPool;
+    private final ExecutorService businessPool;
 
+    private final DrainTracker tracker;
     // 服务端共享限流器
     private final RateLimiter rateLimiter;
 
     public NettyServerHandler(
             ServiceProvider serviceProvider,
-            Executor businessPool,
+            ExecutorService businessPool,
+            DrainTracker tracker,
             RateLimiter rateLimiter
     ) {
+
         this.serviceProvider = serviceProvider;
         this.businessPool = businessPool;
+        this.tracker = tracker;
         this.rateLimiter = rateLimiter;
     }
     @Override
@@ -84,9 +89,16 @@ public class NettyServerHandler
         // 3. 从协议消息中取出RpcRequest
         RpcRequest request = (RpcRequest) message.getData();
 
+        // 服务端已经进入停机阶段，不再接收新的业务请求
+        if (businessPool.isShutdown()) {
+            log.warn("服务正在下线，拒绝新请求，requestId={}", message.getRequestId());
+            RpcResponse response = RpcResponse.draining();
+            ctx.writeAndFlush(buildResponse(message, response));
+            return;
+        }
+
         // 尝试从令牌桶获取一个令牌
         if (!rateLimiter.tryAcquire()) {
-
             log.debug(
                     "请求触发限流，服务={}，方法={}，请求ID={}",
                     request.getInterfaceName(),
@@ -115,29 +127,43 @@ public class NettyServerHandler
         try {
             // 5. 提交给独立业务线程池
             businessPool.execute(() -> {
-                log.info("开始执行业务，方法：{}，线程：{}",
-                        request.getMethodName(),
-                        Thread.currentThread().getName());
-                // 6. 类型转换并反射调用
+                log.info("开始执行业务，方法={}，线程={}", request.getMethodName(), Thread.currentThread().getName());
+
+                // 1. 反射执行业务
                 RpcResponse response = getResponse(request, serializer);
-                // 7. 包装成协议消息
+
+                // 2. 构建协议响应
                 RpcMessage responseMessage = buildResponse(message, response);
-                // 8. 发起响应写回
-                ctx.writeAndFlush(responseMessage);
+
+                // 3. 异步发送业务响应
+                ChannelFuture writeFuture = ctx.writeAndFlush(responseMessage);
+
+                // 4. 监听响应写出失败
+                writeFuture.addListener(future -> {
+                    if (!future.isSuccess()) {
+                        log.warn(
+                                "业务响应写出失败，requestId={}",
+                                message.getRequestId(),
+                                future.cause()
+                        );
+                    }
+                });
+
+                // 5. 追踪本次写操作
+                tracker.track(writeFuture);
             });
 
+            //线程池的拒绝策略
         } catch (RejectedExecutionException e) {
-
-            log.warn("业务线程池拒绝请求，方法：{}",
-                    request.getMethodName());
-
-            RpcResponse response =
-                    RpcResponse.fail("服务端繁忙，请稍后再试");
-
-            // 失败响应同样必须包装成RpcMessage
-            ctx.writeAndFlush(
-                    buildResponse(message, response)
-            );
+            RpcResponse response;
+            if (businessPool.isShutdown()) {
+                // 服务端正在下线
+                response = RpcResponse.draining();
+            } else {
+                // 线程池与队列已经满了
+                response = RpcResponse.fail("服务端繁忙，请稍后再试");
+            }
+            ctx.writeAndFlush(buildResponse(message, response));
         }
     }
 

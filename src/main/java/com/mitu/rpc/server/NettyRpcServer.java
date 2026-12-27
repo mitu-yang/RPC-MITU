@@ -1,5 +1,6 @@
 package com.mitu.rpc.server;
 
+import com.mitu.rpc.server.netty.DrainTracker;
 import com.mitu.rpc.server.netty.NettyServerInitializer;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -10,6 +11,8 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import lombok.extern.slf4j.Slf4j;
 
 //V2.2引入独立的业务线程池，使用有界队列和AbortPolicy
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +51,15 @@ public class NettyRpcServer implements RpcServer {
 
     // 独立的业务线程池，所有客户端连接共享
     private ThreadPoolExecutor businessPool;
+
+    // 保存当前服务端所有服务实例对应的注销操作
+    private final List<AutoCloseable> registrations = new ArrayList<>();
+
+    // 当前服务端所有连接共享的停机管理对象
+    private final DrainTracker tracker = new DrainTracker();
+
+    // 当前服务端实例是否已经进入停机流程
+    private boolean stopped;
 
     // 1. 原有直连模式，默认不限流
     public NettyRpcServer(
@@ -98,127 +110,146 @@ public class NettyRpcServer implements RpcServer {
 
     @Override
     public void start(int port) {
-
-        // 1. 创建两个事件循环线程组
-        bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup();
-
-        // 创建独立的业务线程池
-        businessPool = new ThreadPoolExecutor(
-                3,                  // 核心线程数
-                5,                              // 最大线程数
-                60L,                            // 非核心线程空闲存活时间
-                TimeUnit.SECONDS,               // 时间单位
-                new ArrayBlockingQueue<>(10), // 有界阻塞队列
-                new ThreadPoolExecutor.AbortPolicy() // 拒绝策略
-        );
-        //阻塞队列：
-//        - offer()：队列满了，立即告诉线程池入队失败。
-//        - put()：队列满了，提交任务的线程一直等待，直到队列有空位。
-
         try {
-            // 2. 创建服务端启动器
-            ServerBootstrap bootstrap = new ServerBootstrap();
-
-            bootstrap
-                    // 指定负责接收连接和处理网络读写的线程组
-                    .group(bossGroup, workerGroup)
-                    // 指定服务端使用 NIO TCP 监听通道
-                    .channel(NioServerSocketChannel.class)
-                    // 为每个新建立的客户端连接初始化 Pipeline
-                    .childHandler(
-                            new NettyServerInitializer(serviceProvider, businessPool,rateLimiter));
-
-            // 3. 绑定端口，并同步等待绑定完成
-            ChannelFuture future = bootstrap.bind(port);
-
-            // 提前保存 Channel，确保发生异常时也能够关闭
-            serverChannel = future.channel();
-            //- future.channel()：获取服务端的监听通道，保存起来，方便后续管理和关闭。
-            //- future.sync()：阻塞当前线程，等待端口绑定操作完成。
-            future.sync();
-            // 3. 注册服务到注册中心
-            if (serviceRegistry != null) {
-                // 获取实际绑定的端口
-                InetSocketAddress localAddress = (InetSocketAddress) serverChannel.localAddress();//可以直接获取 Netty 实际绑定成功的端口。
-                InetSocketAddress serviceAddress = new InetSocketAddress(host, localAddress.getPort());
-
-                // 获取所有本地服务名称并逐个注册
-                for (String serviceName : serviceProvider.getServiceNames()) {
-                    serviceRegistry.register(serviceName, serviceAddress
-                    );
-                }
+            // 1. 创建资源、绑定端口、注册服务
+            if (!bindAndRegister(port)) {
+                return;
             }
-
-            // 4. 阻塞当前启动线程，等待服务端监听通道关闭
-            // 不会阻塞 bossGroup 和 workerGroup 中的线程
+            log.info("RPC服务端启动成功，端口={}", port);
+            // 2. 在锁外等待监听Channel关闭
             serverChannel.closeFuture().sync();
-
         } catch (InterruptedException e) {
-
-            // 恢复当前线程的中断状态
             Thread.currentThread().interrupt();
-
-            log.error("Netty RPC 服务端线程被中断", e);
+            log.error("服务端启动线程被中断", e);
 
         } catch (Exception e) {
-
-            log.error("Netty RPC 服务端运行异常", e);
-
+            log.error("RPC服务端启动异常", e);
         } finally {
-
-            // 无论正常退出还是发生异常，都释放资源
+            // 正常退出或者启动失败，都执行资源清理
             stop();
         }
     }
 
-    @Override
-    public void stop() {
+    private synchronized boolean bindAndRegister(int port) throws Exception {
 
-        // 1. 关闭服务端监听通道，不再接收新的连接
-        if (serverChannel != null) {
-            serverChannel.close();
+        // 已经进入停机流程，禁止继续启动
+        if (stopped) {
+            return false;
         }
-//        为什么先关闭业务线程池，再关闭 Worker 线程？
-//
-//        因为业务线程可能还在执行：
-//        ctx.writeAndFlush(response);
-//        如果已经关闭了 Worker 线程组，就可能无法将结果发送回客户端。
-        // 4. 优雅关闭业务线程池
-        if (businessPool != null) {
+        // 1. 创建Netty线程组
+        bossGroup = new NioEventLoopGroup(1);
+        workerGroup = new NioEventLoopGroup();
+        // 2. 创建业务线程池
+        businessPool = new ThreadPoolExecutor(
+                3,
+                5,
+                60L,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(10),
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+        // 3. 创建启动器
+        ServerBootstrap bootstrap = new ServerBootstrap();
+        bootstrap.group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .childHandler(new NettyServerInitializer(
+                                serviceProvider,
+                                businessPool,
+                                tracker,
+                                rateLimiter
+                        )
+                );
 
-            // 不再接收新任务，继续执行已经提交的任务
-            businessPool.shutdown();
+        // 4. 绑定端口
+        ChannelFuture future = bootstrap.bind(port);
+        serverChannel = future.channel();
+        future.sync();
+        // 5. 注册服务
+        if (serviceRegistry != null) {
+            InetSocketAddress localAddress = (InetSocketAddress) serverChannel.localAddress();
+            InetSocketAddress serviceAddress = new InetSocketAddress(host,localAddress.getPort());
 
-            try {
-
-                // 最多等待5秒，让已提交的业务执行完成
-                if (!businessPool.awaitTermination(
-                        5, TimeUnit.SECONDS)) {
-
-                    // 超过5秒，尝试中断正在执行的任务
-                    businessPool.shutdownNow();
-                }
-
-            } catch (InterruptedException e) {
-
-                businessPool.shutdownNow();
-
-                // 恢复当前线程的中断标记
-                Thread.currentThread().interrupt();
+            for (String serviceName : serviceProvider.getServiceNames()) {
+                AutoCloseable registration = serviceRegistry.register(serviceName, serviceAddress);
+                registrations.add(registration);//保存注销操作
             }
         }
+        return true;
+    }
 
-        // 2. 优雅关闭 Boss 线程组
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully();
+    @Override
+    public synchronized void stop() {
+        // 1. 保证停机只执行一次
+        if (stopped) {return;}
+        stopped = true;
+        log.info("RPC服务端开始优雅停机");
+        // 2. 停止接收新的业务任务
+        if (businessPool != null) {
+            businessPool.shutdown();
         }
 
-        // 3. 优雅关闭 Worker 线程组
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully();
+        // 3. 关闭监听Channel
+        if (serverChannel != null) {
+            serverChannel.close().awaitUninterruptibly();
         }
 
+        // 4. 注销当前服务端注册的所有服务
+        for (AutoCloseable registration : registrations) {
+            try {
+                registration.close();
+            } catch (Exception e) {
+                log.warn("注销服务实例失败", e);
+            }
+        }
+        registrations.clear();
 
+        try {
+            if (businessPool != null) {
+                // 5. 等待已经接收的业务任务执行完成
+                boolean finished = businessPool.awaitTermination(5, TimeUnit.SECONDS);
+                if (!finished) {
+                    //1. 尝试停止所有正在执行任务的线程（通过中断线程）。
+                    //2. 将阻塞队列中尚未执行的任务移除。
+                    //3. 返回这些尚未执行的任务。
+                    List<Runnable> remainingTasks = businessPool.shutdownNow();
+                    log.warn(
+                            "业务线程池停机超时，放弃排队任务数量={}",
+                            remainingTasks.size()
+                    );
+
+                } else {
+                    // 6. 等待已经提交给Netty的响应写出
+                    if (!tracker.awaitWrites()) {
+                        log.warn("部分业务响应未能及时写出");
+                    }
+                }
+            }
+
+        } catch (InterruptedException e) {
+
+            if (businessPool != null) {
+                businessPool.shutdownNow();
+            }
+
+            Thread.currentThread().interrupt();
+
+            log.warn("服务端停机等待被中断", e);
+
+        } finally {
+
+            // 7. 关闭所有已经建立的客户端连接
+            tracker.clients().close().awaitUninterruptibly(1, TimeUnit.SECONDS);
+
+            // 8. 关闭Boss线程组
+            if (bossGroup != null) {
+                bossGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
+            }
+
+            // 9. 关闭Worker线程组
+            if (workerGroup != null) {
+                workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
+            }
+            log.info("RPC服务端停机流程结束");
+        }
     }
 }

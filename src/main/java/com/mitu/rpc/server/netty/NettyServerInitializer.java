@@ -13,6 +13,7 @@ import com.mitu.rpc.common.protocol.HeartbeatConfig;
 
 import io.netty.handler.timeout.IdleStateHandler;
 
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import com.mitu.rpc.server.ratelimit.RateLimiter;
 public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
@@ -20,23 +21,31 @@ public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
     // 本地服务注册表
     private final ServiceProvider serviceProvider;
     // 共享业务线程池
-    private final Executor businessPool;
+    private final ExecutorService businessPool;
     // 所有连接共享的限流器
     private final RateLimiter rateLimiter;
+
+    private final DrainTracker tracker;
 
     // 通过构造方法接收服务注册表和业务线程池
     public NettyServerInitializer(
             ServiceProvider serviceProvider,
-            Executor businessPool,
-            RateLimiter rateLimiter) {
+            ExecutorService businessPool,
+            DrainTracker tracker,
+            RateLimiter rateLimiter
+    ) {
+
         this.serviceProvider = serviceProvider;
-        this.rateLimiter = rateLimiter;
-        // 多态赋值
         this.businessPool = businessPool;
+        this.tracker = tracker;
+        this.rateLimiter = rateLimiter;
     }
 
     @Override
     protected void initChannel(SocketChannel ch) {
+        // 将新建立的客户端连接加入统一管理
+        tracker.clients().add(ch);
+
         ChannelPipeline pipeline = ch.pipeline();
 
         // 1. 入站解码器：收到的 ByteBuf -> 反序列化成 RpcRequest
@@ -61,6 +70,7 @@ public class NettyServerInitializer extends ChannelInitializer<SocketChannel> {
                 new NettyServerHandler(
                         serviceProvider,
                         businessPool,
+                        tracker,
                         rateLimiter
                 )
         );
