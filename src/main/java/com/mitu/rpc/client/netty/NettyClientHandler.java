@@ -36,12 +36,10 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
             RpcMessage response) {
 
         // 1. 收到心跳响应
-        if (response.getMessageType()
-                == MessageType.HEARTBEAT_RESPONSE) {
+        if (response.getMessageType() == MessageType.HEARTBEAT_RESPONSE) {
             // 收到有效心跳，清零连续空闲次数
             readerIdleCount = 0;
-            log.info("收到服务端心跳PONG，ChannelId={}",
-                    ctx.channel().id().asShortText());
+            log.info("收到服务端心跳PONG，ChannelId={}", ctx.channel().id().asShortText());
             // 心跳不需要匹配业务Future
             return;
         }
@@ -129,22 +127,16 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
             Object evt) throws Exception {
 
         // 判断是否为读空闲事件
-        if (evt instanceof IdleStateEvent event
-                && event.state() == IdleState.READER_IDLE) {
+        if (evt instanceof IdleStateEvent event && event.state() == IdleState.READER_IDLE) {
 
             // 连续读空闲次数增加
             readerIdleCount++;
             log.info("客户端读空闲，ChannelId={}，连续次数={}", ctx.channel().id().asShortText(), readerIdleCount);
 
             // 达到连续空闲次数阈值，主动关闭当前连接
-            if (readerIdleCount >=
-                    HeartbeatConfig.MAX_READER_IDLE_COUNT) {
-
-                log.warn("长时间未收到服务端消息，关闭连接：{}",
-                        ctx.channel().remoteAddress());
-
+            if (readerIdleCount >= HeartbeatConfig.MAX_READER_IDLE_COUNT) {
+                log.warn("长时间未收到服务端消息，关闭连接：{}", ctx.channel().remoteAddress());
                 ctx.close();
-
                 return;
             }
 

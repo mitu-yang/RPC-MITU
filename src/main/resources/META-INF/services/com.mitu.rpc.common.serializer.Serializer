@@ -1,0 +1,2 @@
+com.mitu.rpc.common.serializer.impl.JdkSerializer
+com.mitu.rpc.common.serializer.impl.JsonSerializer

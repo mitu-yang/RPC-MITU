@@ -2,15 +2,16 @@ package com.mitu.rpc.client;
 
 import com.mitu.rpc.client.proxy.ClientProxy;
 import com.mitu.rpc.client.rpcclient.NettyRpcClient;
-import com.mitu.rpc.common.pojo.User;
+import com.mitu.rpc.common.loadbalance.LoadBalanceFactory;
 import com.mitu.rpc.common.registry.zk.ZkRegistry;
-import com.mitu.rpc.common.service.UserService;
+import com.mitu.rpc.common.serializer.SerializerFactory;
+import com.mitu.rpc.common.serializer.SerializerType;
+
 import lombok.extern.slf4j.Slf4j;
 
 import com.mitu.rpc.common.service.HelloService;
 import com.mitu.rpc.common.loadbalance.LoadBalance;
-import com.mitu.rpc.common.loadbalance.impl.RandomLoadBalance;
-import com.mitu.rpc.common.loadbalance.impl.RoundRobinLoadBalance;
+
 /**
  * 客户端启动入口（先启动 TestServer，再运行本类）
  * v2.1：底层已切换为 Netty，v1 实现保留可随时对照
@@ -21,18 +22,30 @@ public class TestClient {
     public static void main(String[] args) {
 
         try (ZkRegistry registry = new ZkRegistry("127.0.0.1:2181")) {
-            // 1. 创建轮询负载均衡策略
-            //LoadBalance loadBalance = new RoundRobinLoadBalance();
+            // 第一个启动参数：负载均衡策略名称  有第一个参数获取  没有就随机
+            String loadBalanceName = args.length > 0 ? args[0] : "random";
 
-            // 1. 创建随机负载均衡策略
-            LoadBalance loadBalance = new RandomLoadBalance();
+            // 第二个启动参数：序列化器编号   有第二个获取  没有就默认
+            byte serializerType = args.length > 1 ? Byte.parseByte(args[1]) : SerializerType.JDK;
 
-            // 2. 创建RPC客户端
-            NettyRpcClient rpcClient =
-                    new NettyRpcClient(
-                            registry,
-                            loadBalance
-                    );
+            // 通过SPI工厂创建负载均衡对象
+            LoadBalance loadBalance = LoadBalanceFactory.create(loadBalanceName);
+
+            //序列化器和负载均衡器的共享情况：
+            //场景                        	序列化器对象	 轮询对象	计数器Map
+            //1个客户端，3个业务线程	            1	        1	        1
+            //同一个JVM，3个客户端对象	        1	        3	        3
+            //3个JVM，每个JVM一个客户端对象	    3	        3	        3
+
+            // 创建RPC客户端
+            NettyRpcClient rpcClient = new NettyRpcClient(registry, serializerType, loadBalance);
+
+            log.info(
+                    "当前负载均衡策略={}，序列化器={}",
+                    loadBalance.getClass().getSimpleName(),
+                    SerializerFactory.getSerializer(serializerType)
+                            .getClass().getSimpleName()
+            );
 
             // 3. 创建动态代理
             ClientProxy clientProxy = new ClientProxy(rpcClient);

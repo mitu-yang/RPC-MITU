@@ -1,5 +1,6 @@
 package com.mitu.rpc.server;
 
+import com.mitu.rpc.common.serializer.SerializerFactory;
 import com.mitu.rpc.server.netty.DrainTracker;
 import com.mitu.rpc.server.netty.NettyServerInitializer;
 import io.netty.bootstrap.ServerBootstrap;
@@ -136,6 +137,12 @@ public class NettyRpcServer implements RpcServer {
         if (stopped) {
             return false;
         }
+        // 提前加载并检查SPI序列化器
+        log.info(
+                "当前服务端支持的序列化器编号：{}",
+                SerializerFactory.supportedTypes()
+        );
+
         // 1. 创建Netty线程组
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();

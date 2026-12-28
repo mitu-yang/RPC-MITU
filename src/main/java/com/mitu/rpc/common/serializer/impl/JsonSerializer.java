@@ -3,6 +3,7 @@ package com.mitu.rpc.common.serializer.impl;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mitu.rpc.common.serializer.Serializer;
+import com.mitu.rpc.common.serializer.SerializerType;
 
 import java.lang.reflect.Type;
 
@@ -35,5 +36,10 @@ public class JsonSerializer implements Serializer {
                 .constructType(targetType);//将传入的 Type 转换成 Jackson 能理解的 JavaType。
 
         return objectMapper.convertValue(value, javaType);
+    }
+
+    @Override
+    public byte type() {
+        return SerializerType.JSON;
     }
 }

@@ -3,6 +3,7 @@ package com.mitu.rpc.client.rpcclient;
 import com.mitu.rpc.client.netty.NettyClientHandler;
 import com.mitu.rpc.client.netty.NettyClientInitializer;
 import com.mitu.rpc.client.retry.ExponentialBackoff;
+import com.mitu.rpc.common.loadbalance.LoadBalanceFactory;
 import com.mitu.rpc.common.message.RpcRequest;
 import com.mitu.rpc.common.message.RpcResponse;
 import com.mitu.rpc.common.timeout.RpcDeadline;
@@ -57,6 +58,7 @@ import com.mitu.rpc.client.breaker.CircuitBreaker;
 import java.util.ArrayList;
 
 import java.util.concurrent.ConcurrentHashMap;
+import com.mitu.rpc.common.loadbalance.LoadBalanceFactory;
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
@@ -161,10 +163,11 @@ public class NettyRpcClient implements RpcClient {
             ServiceDiscovery serviceDiscovery,
             byte serializerType
     ) {
+
         this(
                 serviceDiscovery,
                 serializerType,
-                new RoundRobinLoadBalance()
+                LoadBalanceFactory.create("roundRobin")  // 默认使用轮询负载均衡
         );
     }
     // 5. 注册中心模式，指定负载均衡策略

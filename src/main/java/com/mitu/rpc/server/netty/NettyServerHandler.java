@@ -280,13 +280,10 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
 
     //处理服务端的空闲读事件
     @Override
-    public void userEventTriggered(
-            ChannelHandlerContext ctx,
-            Object evt) throws Exception {
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
 
         // 服务端长时间没有收到客户端消息
-        if (evt instanceof IdleStateEvent event
-                && event.state() == IdleState.READER_IDLE) {
+        if (evt instanceof IdleStateEvent event && event.state() == IdleState.READER_IDLE) {
 
             log.warn("服务端长时间未收到客户端消息，关闭连接，"
                             + "ChannelId={}，客户端地址={}",
@@ -295,7 +292,6 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
 
             // 只关闭当前发生读空闲的连接
             ctx.close();
-
             return;
         }
         super.userEventTriggered(ctx, evt);

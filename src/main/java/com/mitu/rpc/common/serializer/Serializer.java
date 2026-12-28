@@ -12,4 +12,9 @@ public interface Serializer {
 
     // 按业务声明的类型还原结果，主要给JSON使用
     Object convert(Object value, Type targetType);
+
+    /**
+     * 返回当前序列化器对应的协议编号
+     */
+    byte type();
 }

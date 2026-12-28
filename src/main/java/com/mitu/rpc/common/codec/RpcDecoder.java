@@ -24,9 +24,7 @@ public class RpcDecoder extends ByteToMessageDecoder {
             List<Object> out) throws Exception {
 
         // 1. 消息头没有收完整
-        if (in.readableBytes()
-                < RpcProtocol.HEADER_LENGTH) {
-
+        if (in.readableBytes() < RpcProtocol.HEADER_LENGTH) {
             return;
         }
 

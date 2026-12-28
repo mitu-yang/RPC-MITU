@@ -45,7 +45,6 @@ public class RpcMessage {
 
     //判断是否是心跳消息
     public boolean isHeartbeat() {
-        return messageType == MessageType.HEARTBEAT_REQUEST
-                || messageType == MessageType.HEARTBEAT_RESPONSE;
+        return messageType == MessageType.HEARTBEAT_REQUEST || messageType == MessageType.HEARTBEAT_RESPONSE;
     }
 }
