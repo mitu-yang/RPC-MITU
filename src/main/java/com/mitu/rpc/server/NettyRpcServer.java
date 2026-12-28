@@ -259,4 +259,25 @@ public class NettyRpcServer implements RpcServer {
             log.info("RPC服务端停机流程结束");
         }
     }
+
+
+    /**
+     * 供Spring容器使用的启动方法
+     * 完成端口绑定和服务注册后返回
+     */
+    public void startServing(int port) throws Exception {
+        boolean ready = false;
+        try {
+            // 启动Netty并注册服务
+            ready = bindAndRegister(port);
+            if (!ready) {
+                throw new IllegalStateException("服务端已经停止");
+            }
+        } finally {
+            // 初始化失败时主动释放已经创建的资源
+            if (!ready) {
+                stop();
+            }
+        }
+    }
 }

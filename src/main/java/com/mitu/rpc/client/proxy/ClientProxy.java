@@ -46,6 +46,25 @@ public class ClientProxy implements InvocationHandler {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) {
+        // Object自身的方法在本地处理
+        if (method.getDeclaringClass() == Object.class) {
+            return switch (method.getName()) {
+                case "toString" -> "RpcProxy("//返回代理对象的描述信息。
+                                + proxy.getClass()
+                                .getInterfaces()[0]
+                                .getName()
+                                + ")";
+
+                case "hashCode" -> System.identityHashCode(proxy);//返回代理对象自身的身份哈希值。
+
+                case "equals" -> proxy == args[0];//判断两个引用是不是指向同一个对象。
+
+                default -> throw new UnsupportedOperationException(
+                                method.toString()
+                        );
+            };
+        }
+
         //组装请求
         RpcRequest request = RpcRequest.builder()
                 .interfaceName(method.getDeclaringClass().getName())

@@ -1,0 +1,24 @@
+mitu:
+  rpc:
+
+    # 当前启动角色
+    #| provider | 服务提供者，也就是服务端 |
+    #| consumer | 服务消费者，也就是客户端 |
+    role: provider
+    # ZooKeeper地址
+    zk-address: "127.0.0.1:2181"
+    # 服务端对外注册的IP地址
+    host: "127.0.0.1"
+    # RPC服务端监听端口
+    port: 9999
+    # 序列化器编号
+    # 0 = JDK
+    # 1 = JSON
+    serializer: 1
+
+    # 负载均衡策略  轮询
+    load-balance: roundRobin
+    # 令牌桶最大容量
+    capacity: 10
+    # 每秒生成的令牌数量
+    refill-rate: 5

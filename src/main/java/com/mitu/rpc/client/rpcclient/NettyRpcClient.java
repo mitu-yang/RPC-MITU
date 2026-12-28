@@ -62,19 +62,6 @@ import com.mitu.rpc.common.loadbalance.LoadBalanceFactory;
 @Slf4j
 public class NettyRpcClient implements RpcClient {
 
-    // EventLoopGroup 和 Bootstrap 创建开销较大、线程安全，
-    // 整个客户端共用一个即可（不要每次 new，否则每次调用都会泄漏一组线程）
-    //可以将 EventLoopGroup 理解为一个专门负责网络通信的线程组，但它与普通的业务线程池不同，其中的每个 EventLoop 都负责持续处理网络事件。
-    private static final EventLoopGroup GROUP = new NioEventLoopGroup();
-    //Bootstrap 中文可以理解为客户端启动器、客户端引导器。相当于创建网络连接的工厂。
-    //
-    //它主要负责配置客户端的网络通信方式，并根据这些配置创建 Channel、建立网络连接。
-    //与Socket socket = new Socket(host, port)类似。
-    private static final Bootstrap BOOTSTRAP = new Bootstrap();
-
-    //新增加一个 ChannelProvider
-    private static final ChannelProvider CHANNEL_PROVIDER;
-
     // 最大重试次数，不包括第一次正常调用
     private static final int MAX_RETRIES = 2;
 
@@ -86,15 +73,13 @@ public class NettyRpcClient implements RpcClient {
     // 指数退避策略
     private static final ExponentialBackoff BACKOFF = new ExponentialBackoff(100L, 1000L);
 
-    static {
-        // 指定线程组、Channel 类型（NIO 客户端用 NioSocketChannel）、每条连接的 Pipeline 初始化器
-        BOOTSTRAP.group(GROUP)//使用哪个线程组？
-                .channel(NioSocketChannel.class)//基于 Java NIO 的 TCP 客户端通道
-                // 底层TCP建连超时时间
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000)
-                .handler(new NettyClientInitializer());//数据应该如何处理？
-        // 所有NettyRpcClient实例共享连接管理器
-        CHANNEL_PROVIDER = new ChannelProvider(BOOTSTRAP);
+    // 当前客户端使用的网络通信资源
+    private final ClientTransport transport;
+    /**
+     * 非Spring环境使用的默认共享网络资源
+     */
+    private static final class Defaults {
+        private static final ClientTransport TRANSPORT = new ClientTransport();
     }
 
     // 服务发现组件
@@ -181,14 +166,35 @@ public class NettyRpcClient implements RpcClient {
                 loadBalance
         );
     }
-    // 6. 注册中心模式，同时指定序列化方式和负载均衡策略
+    // 非Spring使用方式
     public NettyRpcClient(
             ServiceDiscovery serviceDiscovery,
             byte serializerType,
             LoadBalance loadBalance
     ) {
+
+        this(
+                serviceDiscovery,
+                serializerType,
+                loadBalance,
+                Defaults.TRANSPORT  //调用默认的
+        );
+    }
+
+    // 支持外部传入网络通信资源
+    public NettyRpcClient(
+            ServiceDiscovery serviceDiscovery,
+            byte serializerType,
+            LoadBalance loadBalance,
+            ClientTransport transport
+    ) {
+
+        this.transport = Objects.requireNonNull(transport, "网络通信组件不能为空");
+
         this.serviceDiscovery = Objects.requireNonNull(serviceDiscovery, "服务发现组件不能为空");
+
         this.serializerType = serializerType;
+
         this.serializer = SerializerFactory.getSerializer(serializerType);
         this.loadBalance = Objects.requireNonNull(loadBalance, "负载均衡策略不能为空");
     }
@@ -223,7 +229,7 @@ public class NettyRpcClient implements RpcClient {
         );
 
         // 3. 获取或复用对应地址的Channel
-        Channel channel = CHANNEL_PROVIDER.getChannel(address, deadline);
+        Channel channel = transport.getChannel(address, deadline);
 
         // 4. 获取当前Channel对应的请求等待表
         PendingRequests pendingRequests = channel.attr(NettyClientHandler.PENDING_REQUESTS).get();
@@ -444,11 +450,8 @@ public class NettyRpcClient implements RpcClient {
         }
     }
 
-    public static void shutdown() {
-        // 1. 关闭所有缓存的长连接
-        CHANNEL_PROVIDER.closeAll();
-        // 2. 关闭客户端IO线程组
-        GROUP.shutdownGracefully();
+    public static void shutdown() {//给默认的使用
+        Defaults.TRANSPORT.close();
     }
 
     //将结果转换为实际需要的类型
@@ -569,6 +572,7 @@ public class NettyRpcClient implements RpcClient {
             );
         }
     }
+
 
 }
 
