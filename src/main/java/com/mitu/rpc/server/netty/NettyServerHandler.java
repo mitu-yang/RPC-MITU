@@ -175,6 +175,7 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
             Serializer serializer) {
 
         try {
+            // 在运行过程中，由于不能确定实现类的具体类型，因此需要使用反射来调用方法
             // 1. 根据接口名获取真实服务实例
             Object service =
                     serviceProvider.getService(

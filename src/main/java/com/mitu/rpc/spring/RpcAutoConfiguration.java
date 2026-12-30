@@ -38,7 +38,14 @@ public class RpcAutoConfiguration {
         var limiter = new TokenBucketRateLimiter(p.capacity(), p.refillRate());
 
         // 创建Netty RPC服务器
-        var server = new NettyRpcServer(services, zk, p.host(), limiter);
+        // 创建Netty RPC服务器
+        var server = new NettyRpcServer(
+                services,
+                zk,
+                p.host(),
+                limiter,
+                p.businessPool()
+        );
 
         server.startServing(p.port());
 

@@ -41,6 +41,9 @@ public class NettyRpcServer implements RpcServer {
     // 当前服务端实例共享的限流器
     private final RateLimiter rateLimiter;
 
+    // 当前服务端使用的业务线程池配置
+    private final BusinessPoolConfig businessPoolConfig;
+
     // Boss 线程组：负责监听端口、接收客户端连接
     private EventLoopGroup bossGroup;
 
@@ -92,7 +95,8 @@ public class NettyRpcServer implements RpcServer {
     }
 
 
-    // 3. 支持自定义限流策略
+
+    // 3. 支持自定义限流策略，使用默认业务线程池配置
     public NettyRpcServer(
             ServiceProvider serviceProvider,
             ServiceRegistry serviceRegistry,
@@ -100,12 +104,38 @@ public class NettyRpcServer implements RpcServer {
             RateLimiter rateLimiter
     ) {
 
+        this(
+                serviceProvider,
+                serviceRegistry,
+                host,
+                rateLimiter,
+                BusinessPoolConfig.defaults()
+        );
+    }
+
+    // 4. 支持自定义限流策略和业务线程池配置
+    public NettyRpcServer(
+            ServiceProvider serviceProvider,
+            ServiceRegistry serviceRegistry,
+            String host,
+            RateLimiter rateLimiter,
+            BusinessPoolConfig businessPoolConfig
+    ) {
+
         this.serviceProvider = serviceProvider;
+
         this.serviceRegistry = serviceRegistry;
+
         this.host = host;
+
         this.rateLimiter = Objects.requireNonNull(
                 rateLimiter,
                 "限流器不能为空"
+        );
+
+        this.businessPoolConfig = Objects.requireNonNull(
+                businessPoolConfig,
+                "业务线程池配置不能为空"
         );
     }
 
@@ -148,12 +178,23 @@ public class NettyRpcServer implements RpcServer {
         workerGroup = new NioEventLoopGroup();
         // 2. 创建业务线程池
         businessPool = new ThreadPoolExecutor(
-                3,
-                5,
+                // 核心线程数
+                businessPoolConfig.coreThreads(),
+                // 最大线程数
+                businessPoolConfig.maxThreads(),
+                // 非核心线程空闲存活时间
                 60L,
                 TimeUnit.SECONDS,
-                new ArrayBlockingQueue<>(10),
+                // 有界阻塞队列
+                new ArrayBlockingQueue<>(businessPoolConfig.queueCapacity()),
+                // 线程池满载时抛出异常
                 new ThreadPoolExecutor.AbortPolicy()
+        );
+        log.info(
+                "业务线程池创建成功，核心线程数={}，最大线程数={}，队列容量={}",
+                businessPool.getCorePoolSize(),
+                businessPool.getMaximumPoolSize(),
+                businessPoolConfig.queueCapacity()
         );
         // 3. 创建启动器
         ServerBootstrap bootstrap = new ServerBootstrap();

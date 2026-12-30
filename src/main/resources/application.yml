@@ -22,3 +22,12 @@ mitu:
     capacity: 10
     # 每秒生成的令牌数量
     refill-rate: 5
+
+    # V6.2 业务线程池配置
+    business-pool:
+      # 核心线程数
+      core-threads: 8
+      # 最大线程数
+      max-threads: 8
+      # 阻塞队列容量
+      queue-capacity: 10
