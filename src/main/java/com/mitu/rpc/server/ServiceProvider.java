@@ -28,10 +28,20 @@ public class ServiceProvider {
      * @param service        服务接口的实现类实例，例如 new UserServiceImpl()
      */
     public void register(Class<?> interfaceClass, Object service) {
-        // 用接口全限定名作为 key，而不是实现类名：
-        // 因为客户端代理调用时拿到的是接口名（method.getDeclaringClass().getName()），
-        // 两端必须使用同一个 key 才能对上
-        serviceMap.put(interfaceClass.getName(), service);
+
+        // 1. 校验传入的类型是否为接口
+        // 2. 校验当前服务对象是否实现了该接口
+        if (!interfaceClass.isInterface() || !interfaceClass.isInstance(service)) {//类似于service instanceof UserService
+            throw new IllegalArgumentException("服务对象与接口不匹配：" + interfaceClass.getName());
+        }
+
+        // 获得接口全限定名
+        String name = interfaceClass.getName();
+
+        // 注册服务，禁止重复注册
+        if (serviceMap.putIfAbsent(name, service) != null) {
+            throw new IllegalStateException("重复注册 RPC 接口：" + name);
+        }
     }
 
     /**

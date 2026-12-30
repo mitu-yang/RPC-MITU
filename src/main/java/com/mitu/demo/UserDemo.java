@@ -1,5 +1,6 @@
 package com.mitu.demo;
 
+import com.mitu.rpc.common.annotation.RpcReference;
 import com.mitu.rpc.common.pojo.User;
 import com.mitu.rpc.common.service.UserService;
 
@@ -7,6 +8,8 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+
+import javax.swing.*;
 
 @Component
 @ConditionalOnProperty(
@@ -18,12 +21,8 @@ import org.springframework.stereotype.Component;
 //run(ApplicationArguments args)
 public class UserDemo implements ApplicationRunner {
 
-    private final UserService userService;
-
-    // 构造方法注入远程代理对象
-    public UserDemo(UserService userService) {
-        this.userService = userService;
-    }
+    @RpcReference
+    private UserService userService;
 
     @Override
     public void run(ApplicationArguments args) {

@@ -7,11 +7,12 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-
+import com.mitu.rpc.common.annotation.RpcService;
 /**
  * 服务端真正的业务实现：用内存 Map 模拟数据库
  */
 @Slf4j
+@RpcService(interfaceClass = UserService.class)
 public class UserServiceImpl implements UserService {
     //用线程安全的hashmap和int原子类模拟数据库
     private final Map<Integer, User> userMap = new ConcurrentHashMap<>();

@@ -14,7 +14,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-
+import org.springframework.beans.factory.ObjectProvider;
 @AutoConfiguration
 @EnableConfigurationProperties(RpcProperties.class)
 public class RpcAutoConfiguration {
@@ -75,6 +75,11 @@ public class RpcAutoConfiguration {
         @Bean
         ClientProxy clientProxy(NettyRpcClient client) {
             return new ClientProxy(client);
+        }
+
+        @Bean
+        static RpcReferenceBeanPostProcessor rpcReferenceBeanPostProcessor(ObjectProvider<ClientProxy> clientProxy) {
+            return new RpcReferenceBeanPostProcessor(clientProxy);
         }
     }
 }

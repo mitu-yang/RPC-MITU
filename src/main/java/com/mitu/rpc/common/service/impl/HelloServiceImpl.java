@@ -1,17 +1,18 @@
 package com.mitu.rpc.common.service.impl;
 
+import com.mitu.rpc.common.annotation.RpcService;
 import com.mitu.rpc.common.service.HelloService;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 
 @Slf4j
+@RpcService(interfaceClass = HelloService.class)
 public class HelloServiceImpl implements HelloService {
 
-    // 当前服务实例运行的端口
     private final int port;
 
-    public HelloServiceImpl(int port) {
-
+    public HelloServiceImpl(@Value("${mitu.rpc.port}") int port) {
         this.port = port;
     }
 
