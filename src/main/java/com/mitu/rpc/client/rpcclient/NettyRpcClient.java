@@ -545,10 +545,7 @@ public class NettyRpcClient implements RpcClient {
         try {
 
             // 4. 阻塞当前客户端业务线程，等待响应
-            RpcMessage response = future.get(
-                    waitNanos,
-                    TimeUnit.NANOSECONDS
-            );
+            RpcMessage response = future.get(waitNanos, TimeUnit.NANOSECONDS);
 
             // 5. 返回结果前再次检查总时间
             deadline.check();
