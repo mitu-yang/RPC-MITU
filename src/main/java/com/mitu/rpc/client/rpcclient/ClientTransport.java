@@ -13,42 +13,78 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 
-public final class ClientTransport implements AutoCloseable {//auotocloseable 关闭的时候会调用close方法
-    // 客户端IO线程组
-    private final EventLoopGroup group = new NioEventLoopGroup();
-    // 客户端连接管理器
+public final class ClientTransport implements AutoCloseable {
+
+    // 所有客户端连接共享一个IO线程组
+    private final EventLoopGroup group;
+
+    // 连接管理器
     private final ChannelProvider channels;
+
+    // 默认每个地址一条连接
     public ClientTransport() {
-        // 创建客户端启动器
+        this(1);
+    }
+
+    // 支持自定义每个地址的连接数量
+    public ClientTransport(int connectionsPerAddress) {
+
+        if (connectionsPerAddress < 1) {
+
+            throw new IllegalArgumentException(
+                    "每个地址的连接数至少为1"
+            );
+        }
+
+        // 只创建一次IO线程组
+        group = new NioEventLoopGroup();
+
+        // 所有连接共用这个启动器
         Bootstrap bootstrap = new Bootstrap()
+
                 .group(group)
+
                 .channel(NioSocketChannel.class)
+
                 .option(
                         ChannelOption.CONNECT_TIMEOUT_MILLIS,
                         1000
                 )
+
                 .handler(new NettyClientInitializer());
 
-        // 创建连接管理器
-        channels = new ChannelProvider(bootstrap);
+        // 创建指定容量的连接管理器
+        channels = new ChannelProvider(
+                bootstrap,
+                connectionsPerAddress
+        );
     }
 
-    /**
-     * 获取或复用TCP连接
-     */
-    public Channel getChannel(InetSocketAddress address, RpcDeadline deadline) throws InterruptedException {
-        return channels.getChannel(address, deadline);
+    public Channel getChannel(
+            InetSocketAddress address,
+            RpcDeadline deadline
+    ) throws InterruptedException {
+
+        return channels.getChannel(
+                address,
+                deadline
+        );
     }
 
-    /**
-     * 释放客户端网络资源
-     */
     @Override
     public void close() {
-        // 关闭所有缓存连接
+
+        // 关闭所有地址下面的所有连接
         channels.closeAll();
-        // 关闭客户端IO线程组
-        group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(3, TimeUnit.SECONDS
+
+        // 最后关闭共享的IO线程组
+        group.shutdownGracefully(
+                0,
+                2,
+                TimeUnit.SECONDS
+        ).awaitUninterruptibly(
+                3,
+                TimeUnit.SECONDS
         );
     }
 }

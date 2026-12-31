@@ -25,6 +25,7 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -324,6 +325,132 @@ public class RpcMultiplexingTest {
         assertEquals(2, accepted.get(), "应只新增一条连接");
         assertEquals(3, received.get());
         assertEquals(3, ids.size());
+    }
+
+    // V6.3 多连接首次创建、断线隔离与轮询。
+    @ParameterizedTest
+    @ValueSource(bytes = {SerializerType.JDK, SerializerType.JSON})
+    void twoChannelsShareTenCalls(byte serializer) throws Exception {
+        try (var multi = new ClientTransport(2)) {
+            var client = new NettyRpcClient(name -> List.of(address), serializer,
+                    new RoundRobinLoadBalance(), multi);
+            UserService api = new ClientProxy(client).getProxy(UserService.class);
+            CountDownLatch ready = new CountDownLatch(WIDTH);
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<User>> calls = new ArrayList<>();
+            for (int i = 0; i < WIDTH; i++) {
+                int id = 101 + i;
+                calls.add(callers.submit(() -> {
+                    ready.countDown();
+                    assertTrue(go.await(5, SECONDS));
+                    return api.getUserByUserId(id);
+                }));
+            }
+            assertTrue(ready.await(3, SECONDS));
+            go.countDown();
+            assertTrue(firstTenDecoded.await(2, SECONDS));
+            assertEquals(2, accepted.get());
+            // 已经有十个请求通过服务端解码，两个槽位均已建好。
+            Channel a = multi.getChannel(address, new RpcDeadline(1000));
+            Channel b = multi.getChannel(address, new RpcDeadline(1000));
+            assertNotSame(a, b);
+            assertSame(a.eventLoop().parent(), b.eventLoop().parent());
+            assertNotSame(pending(a), pending(b));
+            assertEquals(5, pending(a).size());
+            assertEquals(5, pending(b).size());
+            users.releaseBatch.countDown();
+            for (int i = 0; i < WIDTH; i++) {
+                checkUser(101 + i, calls.get(i).get(3, SECONDS));
+            }
+            assertEquals(0, pending(a).size());
+            assertEquals(0, pending(b).size());
+            assertEquals(10, ids.size());
+            assertEquals(2, accepted.get());
+        }
+    }
+
+    @Test
+    void fourSlotsRotateWithinOneEventLoopGroup() throws Exception {
+        try (var multi = new ClientTransport(4)) {
+            List<Channel> first = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                Channel c = multi.getChannel(address, new RpcDeadline(2000));
+                assertFalse(first.contains(c));
+                first.add(c);
+                assertSame(first.get(0).eventLoop().parent(), c.eventLoop().parent());
+            }
+            for (int i = 0; i < 12; i++) {
+                assertSame(first.get(i % 4), multi.getChannel(address, new RpcDeadline(1000)));
+            }
+        }
+    }
+
+    @Test
+    void reconnectOneSlotAndStop() throws Exception {
+        var multi = new ClientTransport(2);
+        Channel a, b, replacement;
+        try {
+            a = multi.getChannel(address, new RpcDeadline(2000));
+            b = multi.getChannel(address, new RpcDeadline(2000));
+            assertNotSame(a, b);
+            assertSame(a, multi.getChannel(address, new RpcDeadline(1000)));
+            assertSame(b, multi.getChannel(address, new RpcDeadline(1000)));
+
+            a.close().sync();
+            replacement = multi.getChannel(address, new RpcDeadline(2000));
+            assertNotSame(a, replacement);
+            assertNotSame(b, replacement);
+            assertTrue(replacement.isActive());
+            assertSame(b, multi.getChannel(address, new RpcDeadline(1000)));
+            assertSame(replacement, multi.getChannel(address, new RpcDeadline(1000)));
+        } finally {
+            multi.close();
+        }
+        assertTrue(b.closeFuture().await(2, SECONDS));
+        assertTrue(replacement.closeFuture().await(2, SECONDS));
+        assertThrows(IllegalStateException.class, () ->
+                multi.getChannel(address, new RpcDeadline(1000)));
+    }
+
+    @Test
+    void twoConnectionsFailIndependently() throws Exception {
+        try (var multi = new ClientTransport(2)) {
+            var client = new NettyRpcClient(name -> List.of(address), SerializerType.JSON,
+                    new RoundRobinLoadBalance(), multi);
+            UserService api = new ClientProxy(client).getProxy(UserService.class);
+            Future<User> first = callers.submit(() -> api.getUserByUserId(1));
+            assertTrue(users.aEntered.await(2, SECONDS));
+            Future<User> second = callers.submit(() -> api.getUserByUserId(2));
+            assertTrue(users.bEntered.await(2, SECONDS));
+            Channel a = multi.getChannel(address, new RpcDeadline(1000));
+            Channel b = multi.getChannel(address, new RpcDeadline(1000));
+            assertEquals(1, pending(a).size());
+            assertEquals(1, pending(b).size());
+            a.close().sync();
+            assertThrows(ExecutionException.class, () -> first.get(2, SECONDS));
+            assertEquals(0, pending(a).size());
+            assertTrue(b.isActive());
+            assertEquals(1, pending(b).size());
+            users.releaseB.countDown();
+            checkUser(2, second.get(2, SECONDS));
+            assertEquals(0, pending(b).size());
+            users.releaseA.countDown();
+        }
+    }
+
+    @Test
+    void connectionCountConfig() {
+        var source = new org.springframework.boot.context.properties.source.MapConfigurationPropertySource();
+        source.put("mitu.rpc.role", "consumer");
+        var binder = new org.springframework.boot.context.properties.bind.Binder(source);
+        var type = com.mitu.rpc.spring.RpcProperties.class;
+        assertEquals(1, binder.bind("mitu.rpc", type).get().connectionsPerAddress());
+        source.put("mitu.rpc.connections-per-address", "2");
+        assertEquals(2, binder.bind("mitu.rpc", type).get().connectionsPerAddress());
+        source.put("mitu.rpc.connections-per-address", "0");
+        assertThrows(org.springframework.boot.context.properties.bind.BindException.class,
+                () -> binder.bind("mitu.rpc", type));
+        assertThrows(IllegalArgumentException.class, () -> new ClientTransport(0));
     }
 
     private void checkCallFailure(Future<User> call, String expected) {

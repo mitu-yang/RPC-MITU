@@ -23,6 +23,9 @@ mitu:
     # 每秒生成的令牌数量
     refill-rate: 5
 
+    # V6.3 客户端连接池配置
+    connections-per-address: 2
+
     # V6.2 业务线程池配置
     business-pool:
       # 核心线程数

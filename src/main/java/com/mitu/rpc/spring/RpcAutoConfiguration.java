@@ -58,8 +58,13 @@ public class RpcAutoConfiguration {
     static class ClientConfiguration {
 
         @Bean(destroyMethod = "close")
-        ClientTransport clientTransport() {
-            return new ClientTransport();
+        ClientTransport clientTransport(
+                RpcProperties p
+        ) {
+
+            return new ClientTransport(
+                    p.connectionsPerAddress()
+            );
         }
 
         @Bean(destroyMethod = "")
