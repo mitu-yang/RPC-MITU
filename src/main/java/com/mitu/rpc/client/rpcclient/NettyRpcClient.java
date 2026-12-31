@@ -220,13 +220,10 @@ public class NettyRpcClient implements RpcClient {
                 .data(request)
                 .build();
 
-        log.info(
-                "开始RPC调用，方法={}，第{}次尝试，请求ID={}，地址={}",
-                request.getMethodName(),
-                attempt,
-                requestId,
-                address
-        );
+        if (log.isDebugEnabled()) {
+            log.debug("开始RPC调用，方法={}，第{}次尝试，请求ID={}，地址={}",
+                    request.getMethodName(), attempt, requestId, address);
+        }
 
         // 3. 获取或复用对应地址的Channel
         Channel channel = transport.getChannel(address, deadline);

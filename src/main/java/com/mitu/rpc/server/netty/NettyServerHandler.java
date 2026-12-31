@@ -8,9 +8,6 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import lombok.extern.slf4j.Slf4j;
 
-import java.lang.reflect.Method;
-
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -19,8 +16,6 @@ import com.mitu.rpc.common.protocol.RpcMessage;
 
 import com.mitu.rpc.common.serializer.Serializer;
 import com.mitu.rpc.common.serializer.SerializerFactory;
-
-import java.lang.reflect.Type;
 
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
@@ -63,7 +58,7 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
 
         // 收到客户端心跳请求
         if (message.getMessageType() == MessageType.HEARTBEAT_REQUEST) {
-            log.info("服务端收到心跳PING，ChannelId={}", ctx.channel().id().asShortText());
+            log.debug("服务端收到心跳PING，ChannelId={}", ctx.channel().id());
             // 创建心跳响应
             RpcMessage heartbeatResponse = RpcMessage.heartbeatResponse();
             // 通过原来的连接直接返回
@@ -120,14 +115,15 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
                 SerializerFactory.getSerializer(
                         message.getSerializerType()
                 );
-        log.info("收到RPC请求，方法：{}，请求ID：{}，线程：{}",
-                request.getMethodName(),
-                message.getRequestId(),
-                Thread.currentThread().getName());
+        if (log.isDebugEnabled()) {
+            log.debug("收到RPC请求，方法={}，请求ID={}", request.getMethodName(), message.getRequestId());
+        }
         try {
             // 5. 提交给独立业务线程池
             businessPool.execute(() -> {
-                log.info("开始执行业务，方法={}，线程={}", request.getMethodName(), Thread.currentThread().getName());
+                if (log.isDebugEnabled()) {
+                    log.debug("开始执行业务，方法={}，请求ID={}", request.getMethodName(), message.getRequestId());
+                }
 
                 // 1. 反射执行业务
                 RpcResponse response = getResponse(request, serializer);
@@ -175,55 +171,7 @@ public class NettyServerHandler extends SimpleChannelInboundHandler<RpcMessage> 
             Serializer serializer) {
 
         try {
-            // 在运行过程中，由于不能确定实现类的具体类型，因此需要使用反射来调用方法
-            // 1. 根据接口名获取真实服务实例
-            Object service =
-                    serviceProvider.getService(
-                            request.getInterfaceName()
-                    );
-            // 2. 查找需要调用的方法
-            Method method = service.getClass().getMethod(
-                    request.getMethodName(),
-                    request.getParamTypes()
-            );
-
-            // 3. 获取请求中的参数值
-            Object[] params = request.getParams();
-
-            // 4. 获取真实方法声明的参数类型
-            Type[] parameterTypes =
-                    method.getGenericParameterTypes();
-
-            // 5. 校验参数数量
-            int count = params == null ? 0 : params.length;
-
-            if (count != parameterTypes.length) {
-
-                throw new IllegalArgumentException(
-                        "RPC请求参数数量不匹配"
-                );
-            }
-
-            // 6. 将参数还原为声明的类型
-            if (params != null) {
-
-                for (int i = 0; i < params.length; i++) {
-
-                    params[i] = serializer.convert(
-                            params[i],
-                            parameterTypes[i]
-                    );
-                }
-            }
-
-            // 7. 根据转换后的参数进行反射调用
-            Object result = method.invoke(
-                    service,
-                    params
-            );
-
-            // 8. 封装成功响应
-            return RpcResponse.success(result);
+            return RpcResponse.success(serviceProvider.invoke(request, serializer));
 
         } catch (Exception e) {
 

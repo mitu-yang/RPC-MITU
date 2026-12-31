@@ -1,5 +1,14 @@
 package com.mitu.rpc.server;
 
+import com.mitu.rpc.common.message.RpcRequest;
+import com.mitu.rpc.common.serializer.Serializer;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,13 +22,20 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ServiceProvider {
 
-    // key = 接口全限定名（如 com.mitu.rpc.common.service.UserService）
-    // value = 接口实现类实例（如 UserServiceImpl 对象）
-    // 用 ConcurrentHashMap 而不是 HashMap：服务端是多线程处理请求的，
-    // 可能一边注册服务、一边有请求在查服务，需要保证并发安全
-    //服务端收到 RPC 请求之后，应该调用本地哪个 Java 对象？
-    //而ZooKeeper 注册中心，客户端想调用 UserService 时，应该连接哪台服务器？
-    private final Map<String, Object> serviceMap = new ConcurrentHashMap<>();
+    // 同一接口的所有连接、业务线程共享这张只读方法表。实例和方法表一起发布。
+    private final Map<String, RegisteredService> serviceMap = new ConcurrentHashMap<>();
+
+    private record RegisteredService(Object instance, Map<MethodKey, ServiceMethod> methods) {}
+
+    // 方法可能重载。List 按元素比较，两次反序列化得到的 Class 数组也能匹配。
+    private record MethodKey(String name, List<Class<?>> types) {
+        static MethodKey of(String name, Class<?>[] types) {
+            return new MethodKey(name, types == null ? List.of() : Arrays.asList(types));
+        }
+    }
+
+    // 缓存声明信息，不缓存某次调用的参数和结果。
+    private record ServiceMethod(Method method, Type[] parameterTypes) {}
 
     /**
      * 注册服务：把一个接口和它的实现类实例对应起来
@@ -38,8 +54,17 @@ public class ServiceProvider {
         // 获得接口全限定名
         String name = interfaceClass.getName();
 
-        // 注册服务，禁止重复注册
-        if (serviceMap.putIfAbsent(name, service) != null) {
+        // 注册时只扫描接口公开的实例方法，保留 List<User> 等泛型信息。
+        Map<MethodKey, ServiceMethod> methods = new HashMap<>();
+        for (Method method : interfaceClass.getMethods()) {
+            if (Modifier.isStatic(method.getModifiers()) || method.isBridge()) {
+                continue;
+            }
+            MethodKey key = MethodKey.of(method.getName(), method.getParameterTypes());
+            methods.put(key, new ServiceMethod(method, method.getGenericParameterTypes()));
+        }
+        RegisteredService registered = new RegisteredService(service, Map.copyOf(methods));
+        if (serviceMap.putIfAbsent(name, registered) != null) {
             throw new IllegalStateException("重复注册 RPC 接口：" + name);
         }
     }
@@ -52,13 +77,36 @@ public class ServiceProvider {
      * @throws IllegalArgumentException 找不到对应服务时抛出，由上层捕获并返回失败响应
      */
     public Object getService(String interfaceName) {
-        // 从注册表里取实现类实例
-        Object service = serviceMap.get(interfaceName);
+        return lookup(interfaceName).instance();
+    }
+
+    private RegisteredService lookup(String interfaceName) {
+        RegisteredService service = serviceMap.get(interfaceName);
         // 没注册过或者名字写错了：明确抛出异常，避免返回 null 后上层反射时出现难以排查的 NPE
         if (service == null) {
             throw new IllegalArgumentException("未找到服务：" + interfaceName);
         }
         return service;
+    }
+
+    /** BIO 和 Netty 统一从已注册接口中查找方法，调用仍在当前业务线程执行。 */
+    public Object invoke(RpcRequest request, Serializer serializer) throws ReflectiveOperationException {
+        RegisteredService service = lookup(request.getInterfaceName());
+        MethodKey key = MethodKey.of(request.getMethodName(), request.getParamTypes());
+        ServiceMethod cached = service.methods().get(key);
+        if (cached == null) {
+            throw new NoSuchMethodException(request.getInterfaceName() + "." + key.name() + key.types());
+        }
+
+        Object[] args = request.getParams();
+        int count = args == null ? 0 : args.length;
+        if (count != cached.parameterTypes().length) {
+            throw new IllegalArgumentException("RPC请求参数数量不匹配");
+        }
+        for (int i = 0; i < count; i++) {
+            args[i] = serializer.convert(args[i], cached.parameterTypes()[i]);
+        }
+        return cached.method().invoke(service.instance(), args);
     }
 
     /**

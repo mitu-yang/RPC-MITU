@@ -2,6 +2,7 @@ package com.mitu.rpc.common.serializer.impl;
 
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.util.ClassUtil;
 import com.mitu.rpc.common.serializer.Serializer;
 import com.mitu.rpc.common.serializer.SerializerType;
 
@@ -27,14 +28,19 @@ public class JsonSerializer implements Serializer {
     }
 
     @Override
-    //JDK 原生序列化和 JSON 序列化还原对象的方式不同。JDK 序列化能够保留对象的类型信息，而 JSON 通常只保存数据，不完整保留 Java 类型信息。
-    //json反序列化时，需要使用 JavaType 来指定类型信息，根据指定类型构建对象，从而实现对象的还原
     public Object convert(Object value, Type targetType) {
-
-        JavaType javaType = objectMapper
-                .getTypeFactory()
-                .constructType(targetType);//将传入的 Type 转换成 Jackson 能理解的 JavaType。
-
+        // JSON 已经解出了正确类型时，直接复用。例如 String、Integer 和装箱的 int。
+        if (targetType instanceof Class<?> type) {
+            if (value == null && !type.isPrimitive()) {
+                return null;
+            }
+            Class<?> expected = type.isPrimitive() ? ClassUtil.wrapperType(type) : type;
+            if (expected.isInstance(value)) {
+                return value;
+            }
+        }
+        // List<User> 不能只判断外层 List。Map -> User、Integer -> Long 也要保留转换。
+        JavaType javaType = objectMapper.constructType(targetType);
         return objectMapper.convertValue(value, javaType);
     }
 

@@ -19,11 +19,9 @@ public class HelloServiceImpl implements HelloService {
     @Override
     public String sayHello(String name) {
 
-        log.info(
-                "执行sayHello方法，当前服务端口={}，业务线程={}",
-                port,
-                Thread.currentThread().getName()
-        );
+        if (log.isDebugEnabled()) {
+            log.debug("执行sayHello方法，当前服务端口={}", port);
+        }
 
         return "Hello " + name
                 + "，来自服务端口：" + port;

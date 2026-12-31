@@ -21,7 +21,7 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public User getUserByUserId(Integer id) {
-        log.info("查询用户，id={}", id);
+        log.debug("查询用户，id={}", id);
         return userMap.get(id);
     }
 
@@ -31,7 +31,9 @@ public class UserServiceImpl implements UserService {
         int id = idGenerator.incrementAndGet();
         user.setId(id);
         userMap.put(id, user);
-        log.info("新增用户，id={}, user={}", id, user);
+        if (log.isDebugEnabled()) {
+            log.debug("新增用户，id={}", id);
+        }
         return id;
     }
 }

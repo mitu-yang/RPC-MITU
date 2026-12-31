@@ -39,7 +39,7 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
         if (response.getMessageType() == MessageType.HEARTBEAT_RESPONSE) {
             // 收到有效心跳，清零连续空闲次数
             readerIdleCount = 0;
-            log.info("收到服务端心跳PONG，ChannelId={}", ctx.channel().id().asShortText());
+            log.debug("收到服务端心跳PONG，ChannelId={}", ctx.channel().id());
             // 心跳不需要匹配业务Future
             return;
         }
@@ -131,7 +131,7 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
 
             // 连续读空闲次数增加
             readerIdleCount++;
-            log.info("客户端读空闲，ChannelId={}，连续次数={}", ctx.channel().id().asShortText(), readerIdleCount);
+            log.debug("客户端读空闲，ChannelId={}，连续次数={}", ctx.channel().id(), readerIdleCount);
 
             // 达到连续空闲次数阈值，主动关闭当前连接
             if (readerIdleCount >= HeartbeatConfig.MAX_READER_IDLE_COUNT) {
@@ -144,8 +144,7 @@ public class NettyClientHandler extends SimpleChannelInboundHandler<RpcMessage> 
             RpcMessage heartbeat =
                     RpcMessage.heartbeatRequest();
 
-            log.info("客户端发送心跳PING，ChannelId={}",
-                    ctx.channel().id().asShortText());
+            log.debug("客户端发送心跳PING，ChannelId={}", ctx.channel().id());
 
             // 使用当前连接发送心跳
             //writeAndFlush() 返回一个 ChannelFuture，用来表示这次发送操作的结果。
